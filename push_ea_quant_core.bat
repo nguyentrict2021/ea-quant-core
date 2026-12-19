@@ -20,7 +20,6 @@ echo.
 >>"%LOG_FILE%" echo [%DATE% %TIME%] BAT DAU COMMIT ^& PUSH
 >>"%LOG_FILE%" echo ========================================================
 
-:: 1. Kiem tra dung thu muc ea-quant-core
 if exist "pyproject.toml" goto :DIR_OK
 if exist "ea-quant-core\pyproject.toml" (
     echo [INFO] Tu dong chuyen vao thu muc con ea-quant-core...
@@ -31,14 +30,12 @@ set "FAIL_REASON=Khong tim thay pyproject.toml. Hay dat file .bat trong thu muc 
 goto :FAIL
 
 :DIR_OK
-:: 2. Kiem tra Git
 where git >nul 2>nul
 if errorlevel 1 (
     set "FAIL_REASON=May chua cai Git hoac Git chua co trong PATH."
     goto :FAIL
 )
 
-:: 3. Khoi tao hoac cap nhat remote
 if not exist ".git" (
     echo [1/5] Khoi tao Git repository lan dau...
     git init >"%TMP_OUT%" 2>&1
@@ -50,7 +47,6 @@ if not exist ".git" (
     if errorlevel 1 git remote add origin "%REPO_URL%" >nul 2>&1
 )
 
-:: 3b. Tu dong go ket detached HEAD / rebase do dang (giu nguyen 100% file tren dia)
 if exist ".git\rebase-merge" rmdir /s /q ".git\rebase-merge" >nul 2>&1
 if exist ".git\rebase-apply" rmdir /s /q ".git\rebase-apply" >nul 2>&1
 set "CUR_BRANCH="
@@ -61,7 +57,6 @@ if "!CUR_BRANCH!"=="" (
     git checkout -B main >nul 2>&1
 )
 
-:: 3c. Dam bao git_push_log.txt KHONG bi Git theo doi (tranh ket pull --rebase)
 if not exist ".gitignore" type nul > ".gitignore"
 findstr /x /c:"git_push_log.txt" ".gitignore" >nul 2>&1
 if errorlevel 1 (
@@ -69,13 +64,11 @@ if errorlevel 1 (
 )
 git rm --cached git_push_log.txt >nul 2>&1
 
-:: 4. Hien thi trang thai file
 echo.
 echo [2/5] Trang thai file hien tai:
 git status -s
 echo.
 
-:: 5. Nhap commit message & tag
 set "DEFAULT_MSG=feat: update ea-quant-core v2.2.0"
 set "COMMIT_MSG="
 set /p "COMMIT_MSG=Nhap commit message (Enter de dung mac dinh): "
@@ -87,7 +80,6 @@ set /p "TAG_VER=Nhap version tag (vd: v2.2.0, Enter de bo qua): "
 >>"%LOG_FILE%" echo Commit Message: !COMMIT_MSG!
 if not "!TAG_VER!"=="" >>"%LOG_FILE%" echo Version Tag   : !TAG_VER!
 
-:: 6. Add & Commit
 echo.
 echo [3/5] Dang add ^& commit...
 git add -A >"%TMP_OUT%" 2>&1
@@ -112,7 +104,6 @@ type "%TMP_OUT%"
 type "%TMP_OUT%" >>"%LOG_FILE%"
 
 :DO_PUSH
-:: 7. Push len origin main
 echo.
 echo [4/5] Dang push len origin main...
 git push -u origin main >"%TMP_OUT%" 2>&1
@@ -168,7 +159,6 @@ type "%TMP_OUT%"
 type "%TMP_OUT%" >>"%LOG_FILE%"
 
 :DO_TAG
-:: 8. Tao & push tag neu co nhap
 if "!TAG_VER!"=="" (
     echo.
     echo [5/5] Bo qua tao tag.

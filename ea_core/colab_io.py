@@ -1,8 +1,4 @@
-<<<<<<< HEAD
-"""Colab-only I/O: 3-tier MT5T .bin.gz tick loader, R2 sync, Block MC & schema-adaptive SQLite Registry."""
-=======
 """Colab-only I/O: 3-tier MT5T .bin.gz tick loader, R2 sync, Block MC, SQLite Registry & bootstrap_stage1."""
->>>>>>> ff60d41 (feat: add MQL5 standard indicator pack & bootstrap_stage1 (v2.2.0))
 import os
 import sys
 import gzip
@@ -424,11 +420,8 @@ def query_registry(ea_name=None, top_n=20, db_path=REGISTRY_DB):
         q += " LIMIT ?"
         args.append(top_n)
         return pd.read_sql_query(q, con, params=args)
-<<<<<<< HEAD
-=======
 
 
->>>>>>> ff60d41 (feat: add MQL5 standard indicator pack & bootstrap_stage1 (v2.2.0))
 def bootstrap_stage1(symbol="XAUUSD", start_date="2024-01-01", end_date="2026-12-31", force_reload=False, label="Stage 1 (GitHub)"):
     """All-in-one Stage 1 initializer: mounts Drive, creates legacy bridge, loads ticks & initializes Registry."""
     if not os.path.exists("/content/drive/MyDrive"):
@@ -438,10 +431,6 @@ def bootstrap_stage1(symbol="XAUUSD", start_date="2024-01-01", end_date="2026-12
         except Exception:
             pass
 
-<<<<<<< HEAD
-    # Cầu nối tương thích 100% với các Stage 3/4/5/6 cũ dùng `import _ea_data_core`
-=======
->>>>>>> ff60d41 (feat: add MQL5 standard indicator pack & bootstrap_stage1 (v2.2.0))
     if os.path.exists("/content"):
         with open("/content/_ea_data_core.py", "w", encoding="utf-8") as f:
             f.write("from ea_core import *\nfrom ea_core.colab_io import *\n")

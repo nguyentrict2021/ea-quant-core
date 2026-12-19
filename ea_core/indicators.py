@@ -1,8 +1,5 @@
 """Shared NumPy/Numba indicators with 1:1 MT5 & TradingView parity (works on Colab & Browser Pyodide)."""
-<<<<<<< HEAD
-=======
 import math
->>>>>>> ff60d41 (feat: add MQL5 standard indicator pack & bootstrap_stage1 (v2.2.0))
 import numpy as np
 from .compat import jit_optional
 
@@ -18,13 +15,10 @@ STANDARD_TIMEFRAMES = {
 TV_SOURCES = ["close", "open", "high", "low", "hl2", "hlc3", "ohlc4", "hlcc4"]
 
 
-<<<<<<< HEAD
-=======
 # =====================================================================
 # 1. TICK AGGREGATION & PRICE SOURCES
 # =====================================================================
 
->>>>>>> ff60d41 (feat: add MQL5 standard indicator pack & bootstrap_stage1 (v2.2.0))
 @jit_optional(cache=False)
 def aggregate_ticks_to_bars_ohlcv(times_ms, bids, tf_ms):
     n = len(times_ms)
@@ -91,13 +85,10 @@ def calc_tv_source(o, h, l, c, src_id):
     return (h + l + 2.0 * c) * 0.25
 
 
-<<<<<<< HEAD
-=======
 # =====================================================================
 # 2. MOVING AVERAGES (SMA, EMA, WMA, SMMA, HMA)
 # =====================================================================
 
->>>>>>> ff60d41 (feat: add MQL5 standard indicator pack & bootstrap_stage1 (v2.2.0))
 @jit_optional(cache=False)
 def calc_sma(arr, period):
     """MT5 iMA(..., MODE_SMA) parity."""
@@ -165,8 +156,6 @@ def calc_smma(arr, period):
 
 
 @jit_optional(cache=False)
-<<<<<<< HEAD
-=======
 def calc_hma(arr, period=14):
     """Hull Moving Average: WMA(2*WMA(n/2) - WMA(n), sqrt(n))."""
     n = len(arr)
@@ -430,7 +419,6 @@ def calc_supertrend(high, low, close, period=10, mult=3.0, use_wilder=True):
 # =====================================================================
 
 @jit_optional(cache=False)
->>>>>>> ff60d41 (feat: add MQL5 standard indicator pack & bootstrap_stage1 (v2.2.0))
 def calc_sma_atr(high, low, close, period):
     """MT5 iATR() parity (SMA of True Range)."""
     n = len(close)
@@ -469,30 +457,6 @@ def calc_wilder_atr(high, low, close, period):
 
 
 @jit_optional(cache=False)
-<<<<<<< HEAD
-def calc_daily_vwap(bar_t, high, low, close, vol):
-    """Daily session-reset VWAP using typical price (H+L+C)/3 and tick volume."""
-    n = len(close)
-    out = np.empty(n, np.float64)
-    prev_day = -1
-    cum_pv = 0.0
-    cum_v = 0.0
-    for i in range(n):
-        d = bar_t[i] // 86_400_000
-        if d != prev_day:
-            prev_day = d
-            cum_pv = 0.0
-            cum_v = 0.0
-        tp = (high[i] + low[i] + close[i]) / 3.0
-        v = float(vol[i]) if vol[i] > 0 else 1.0
-        cum_pv += tp * v
-        cum_v += v
-        out[i] = cum_pv / cum_v
-    return out
-
-
-@jit_optional(cache=False)
-=======
 def calc_bbands(close, period=20, mult=2.0):
     """MT5 iBands() parity (SMA middle + population std dev upper/lower)."""
     n = len(close)
@@ -589,7 +553,6 @@ def calc_fractals(high, low, left=2, right=2):
 # =====================================================================
 
 @jit_optional(cache=False)
->>>>>>> ff60d41 (feat: add MQL5 standard indicator pack & bootstrap_stage1 (v2.2.0))
 def calc_rsi(close, period=14):
     """MT5 iRSI() / TradingView ta.rsi() parity (Wilder smoothing)."""
     n = len(close)
@@ -620,26 +583,6 @@ def calc_rsi(close, period=14):
 
 
 @jit_optional(cache=False)
-<<<<<<< HEAD
-def calc_bbands(close, period=20, mult=2.0):
-    """MT5 iBands() parity (SMA middle + population std dev upper/lower)."""
-    n = len(close)
-    mid = calc_sma(close, period)
-    upper = np.full(n, np.nan)
-    lower = np.full(n, np.nan)
-    if period <= 0 or n < period:
-        return mid, upper, lower
-    for i in range(period - 1, n):
-        m = mid[i]
-        s2 = 0.0
-        for k in range(period):
-            d = close[i - k] - m
-            s2 += d * d
-        std = (s2 / period) ** 0.5
-        upper[i] = m + mult * std
-        lower[i] = m - mult * std
-    return mid, upper, lower
-=======
 def calc_stochastic(high, low, close, k_period=5, d_period=3, slowing=3):
     """MT5 iStochastic(..., MODE_SMA, STO_LOWHIGH) parity. Returns (k_line, d_line)."""
     n = len(close)
@@ -799,4 +742,3 @@ def calc_mfi(high, low, close, vol, period=14):
         else:
             out[i] = 100.0 - (100.0 / (1.0 + sp / sn))
     return out
->>>>>>> ff60d41 (feat: add MQL5 standard indicator pack & bootstrap_stage1 (v2.2.0))

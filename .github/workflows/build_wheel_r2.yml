@@ -9,6 +9,7 @@ on:
       - "pyproject.toml"
       - "tests/**"
   workflow_dispatch:
+
 jobs:
   build-and-publish:
     runs-on: ubuntu-latest
@@ -45,13 +46,13 @@ jobs:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
         run: |
-          if [ -z "$R2_ENDPOINT" ] || [ -z "$R2_BUCKET" ]; then
+          if [ -z "$R2_ENDPOINT" ] || [ -z "$R2_BUCKET" ] || [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; then
             echo "R2 secrets not configured -> skipping R2 upload."
             exit 0
           fi
           pip install -q boto3
           python - <<'PY'
-          import glob, os, boto3
+          import glob, json, os, boto3
 
           s3 = boto3.client(
               "s3",
@@ -63,7 +64,10 @@ jobs:
           bucket = os.environ["R2_BUCKET"]
           for whl in glob.glob("dist/*.whl"):
               fname = os.path.basename(whl)
-              for key in (f"wheels/{fname}", "wheels/ea_quant_core-latest-py3-none-any.whl"):
-                  s3.upload_file(whl, bucket, key, ExtraArgs={"ContentType": "application/octet-stream"})
-                  print(f"Uploaded -> s3://{bucket}/{key}")
+              key = f"wheels/{fname}"
+              s3.upload_file(whl, bucket, key, ExtraArgs={"ContentType": "application/octet-stream"})
+              print(f"Uploaded -> s3://{bucket}/{key}")
+              meta = json.dumps({"wheel": fname, "path": key}).encode("utf-8")
+              s3.put_object(Bucket=bucket, Key="wheels/latest.json", Body=meta, ContentType="application/json")
+              print(f"Updated  -> s3://{bucket}/wheels/latest.json")
           PY
