@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ea-quant-core"
+version = "2.1.0"
+description = "Shared Python quant core (indicators, risk, Colab 3-tier tick loader & SQLite registry) for Google Colab (Numba) and Browser Web (Pyodide)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+colab = [
+    "numba",
+    "pandas",
+    "boto3",
+]
+dev = [
+    "pytest",
+    "build",
+]
+
+[tool.setuptools.packages.find]
+include = ["ea_core*"]
