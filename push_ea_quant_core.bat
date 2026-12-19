@@ -9,13 +9,12 @@ set "TMP_OUT=%TEMP%\ea_git_last_out.txt"
 set "FAIL_REASON="
 
 echo ========================================================
-echo   EA-QUANT-CORE - GIT COMMIT ^& PUSH (CO GHI LOG)
+echo   EA-QUANT-CORE - GIT COMMIT ^& PUSH (v3 - AUTO FIX)
 echo   Repo: %REPO_URL%
 echo   Log : %LOG_FILE%
 echo ========================================================
 echo.
 
-:: Ghi dau moc thoi gian vao log
 >>"%LOG_FILE%" echo.
 >>"%LOG_FILE%" echo ========================================================
 >>"%LOG_FILE%" echo [%DATE% %TIME%] BAT DAU COMMIT ^& PUSH
@@ -51,14 +50,33 @@ if not exist ".git" (
     if errorlevel 1 git remote add origin "%REPO_URL%" >nul 2>&1
 )
 
+:: 3b. Tu dong go ket detached HEAD / rebase do dang (giu nguyen 100% file tren dia)
+if exist ".git\rebase-merge" rmdir /s /q ".git\rebase-merge" >nul 2>&1
+if exist ".git\rebase-apply" rmdir /s /q ".git\rebase-apply" >nul 2>&1
+set "CUR_BRANCH="
+for /f "delims=" %%b in ('git branch --show-current 2^>nul') do set "CUR_BRANCH=%%b"
+if "!CUR_BRANCH!"=="" (
+    echo [INFO] Phat hien detached HEAD -> tu dong gan lai vao nhanh main...
+    >>"%LOG_FILE%" echo [INFO] Auto-attached detached HEAD to main.
+    git checkout -B main >nul 2>&1
+)
+
+:: 3c. Dam bao git_push_log.txt KHONG bi Git theo doi (tranh ket pull --rebase)
+if not exist ".gitignore" type nul > ".gitignore"
+findstr /x /c:"git_push_log.txt" ".gitignore" >nul 2>&1
+if errorlevel 1 (
+    >>".gitignore" echo git_push_log.txt
+)
+git rm --cached git_push_log.txt >nul 2>&1
+
 :: 4. Hien thi trang thai file
 echo.
 echo [2/5] Trang thai file hien tai:
 git status -s
 echo.
 
-:: 5. Nhap commit message & tag (dung !bien! de khong bi crash khi co dau ngoac hay dau ^&)
-set "DEFAULT_MSG=feat: update ea-quant-core"
+:: 5. Nhap commit message & tag
+set "DEFAULT_MSG=feat: update ea-quant-core v2.2.0"
 set "COMMIT_MSG="
 set /p "COMMIT_MSG=Nhap commit message (Enter de dung mac dinh): "
 if "!COMMIT_MSG!"=="" set "COMMIT_MSG=!DEFAULT_MSG!"
@@ -87,7 +105,7 @@ if not errorlevel 1 (
 
 git commit -m "!COMMIT_MSG!" >"%TMP_OUT%" 2>&1
 if errorlevel 1 (
-    set "FAIL_REASON=Loi khi chay git commit (kiem tra user.name/user.email hoac xung dot file)."
+    set "FAIL_REASON=Loi khi chay git commit (kiem tra user.name/user.email)."
     goto :FAIL_WITH_OUT
 )
 type "%TMP_OUT%"
@@ -105,24 +123,41 @@ if not errorlevel 1 (
 )
 
 echo.
-echo [CANH BAO] Push lan 1 that bai. Chi tiet loi:
+echo [CANH BAO] Push lan 1 bi tu choi (nhanh tren GitHub co commit moi hon).
 type "%TMP_OUT%"
 type "%TMP_OUT%" >>"%LOG_FILE%"
 echo.
-set "DO_PULL="
-set /p "DO_PULL=Ban co muon pull --rebase tu GitHub roi push lai khong? (y/n): "
-if /i not "!DO_PULL!"=="y" (
-    set "FAIL_REASON=Push bi tu choi va nguoi dung chon khong pull --rebase."
+set "DO_SYNC="
+set /p "DO_SYNC=Dong bo lich su tu GitHub va giu nguyen ban code hien tai tren may de push len? (y/n): "
+if /i not "!DO_SYNC!"=="y" (
+    set "FAIL_REASON=Push bi tu choi va nguoi dung chon khong dong bo."
     goto :FAIL
 )
 
-git pull origin main --rebase --allow-unrelated-histories >"%TMP_OUT%" 2>&1
+echo [INFO] Dang dong bo tren nen origin/main (giu nguyen toan bo file local)...
+git fetch origin main >"%TMP_OUT%" 2>&1
 if errorlevel 1 (
-    set "FAIL_REASON=Loi khi pull --rebase (co the bi conflict file, can xu ly thu cong)."
+    set "FAIL_REASON=Khong fetch duoc tu GitHub (kiem tra mang hoac quyen truy cap)."
     goto :FAIL_WITH_OUT
 )
-type "%TMP_OUT%"
-type "%TMP_OUT%" >>"%LOG_FILE%"
+
+git reset --soft origin/main >"%TMP_OUT%" 2>&1
+if errorlevel 1 (
+    set "FAIL_REASON=Loi khi reset --soft origin/main."
+    goto :FAIL_WITH_OUT
+)
+
+git add -A >"%TMP_OUT%" 2>&1
+git diff --cached --quiet
+if errorlevel 1 (
+    git commit -m "!COMMIT_MSG!" >"%TMP_OUT%" 2>&1
+    if errorlevel 1 (
+        set "FAIL_REASON=Loi khi commit lai sau dong bo."
+        goto :FAIL_WITH_OUT
+    )
+    type "%TMP_OUT%"
+    type "%TMP_OUT%" >>"%LOG_FILE%"
+)
 
 git push -u origin main >"%TMP_OUT%" 2>&1
 if errorlevel 1 (
