@@ -16,6 +16,7 @@ from ea_core import (
     calc_psar,
     calc_ichimoku,
     calc_supertrend,
+    calc_true_range,
     calc_sma_atr,
     calc_wilder_atr,
     calc_bbands,
@@ -27,6 +28,7 @@ from ea_core import (
     calc_cci,
     calc_wpr,
     calc_momentum,
+    calc_rci,
     calc_daily_vwap,
     calc_obv,
     calc_mfi,
@@ -117,6 +119,16 @@ def test_oscillators_and_volume():
 
     mom = calc_momentum(c, 14)
     assert mom[-1] > 0.0
+
+    rci_up = calc_rci(np.array([1.0, 2.0, 3.0, 4.0, 5.0]), 3)
+    assert np.isnan(rci_up[1]) and np.isclose(rci_up[2], 100.0) and np.isclose(rci_up[4], 100.0)
+    rci_dn = calc_rci(np.array([5.0, 4.0, 3.0, 2.0, 1.0]), 3)
+    assert np.isclose(rci_dn[2], -100.0) and np.isclose(rci_dn[4], -100.0)
+    rci_rand = calc_rci(c, 10)
+    assert -100.0 <= rci_rand[-1] <= 100.0
+
+    tr = calc_true_range(h, l, c)
+    assert tr[-1] >= (h[-1] - l[-1]) - 1e-12
 
     vw = calc_daily_vwap(t, h, l, c, v)
     assert not np.isnan(vw[-1])

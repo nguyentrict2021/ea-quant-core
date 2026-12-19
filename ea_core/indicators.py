@@ -415,14 +415,16 @@ def calc_supertrend(high, low, close, period=10, mult=3.0, use_wilder=True):
 
 
 # =====================================================================
-# 4. VOLATILITY, CHANNELS & SWING (ATR, BBANDS, KELTNER, DONCHIAN, FRACTALS)
+# 4. VOLATILITY, CHANNELS & SWING (TR, ATR, BBANDS, KELTNER, DONCHIAN, FRACTALS)
 # =====================================================================
 
 @jit_optional(cache=False)
-def calc_sma_atr(high, low, close, period):
-    """MT5 iATR() parity (SMA of True Range)."""
+def calc_true_range(high, low, close):
+    """True Range (TR) per bar: max(H-L, |H-C_prev|, |L-C_prev|)."""
     n = len(close)
     tr = np.empty(n, np.float64)
+    if n == 0:
+        return tr
     tr[0] = high[0] - low[0]
     for i in range(1, n):
         hl = high[i] - low[i]
@@ -434,26 +436,19 @@ def calc_sma_atr(high, low, close, period):
         if lc > m:
             m = lc
         tr[i] = m
-    return calc_sma(tr, period)
+    return tr
+
+
+@jit_optional(cache=False)
+def calc_sma_atr(high, low, close, period):
+    """MT5 iATR() parity (SMA of True Range)."""
+    return calc_sma(calc_true_range(high, low, close), period)
 
 
 @jit_optional(cache=False)
 def calc_wilder_atr(high, low, close, period):
     """TradingView ta.atr() parity (Wilder RMA / SMMA of True Range)."""
-    n = len(close)
-    tr = np.empty(n, np.float64)
-    tr[0] = high[0] - low[0]
-    for i in range(1, n):
-        hl = high[i] - low[i]
-        hc = abs(high[i] - close[i - 1])
-        lc = abs(low[i] - close[i - 1])
-        m = hl
-        if hc > m:
-            m = hc
-        if lc > m:
-            m = lc
-        tr[i] = m
-    return calc_smma(tr, period)
+    return calc_smma(calc_true_range(high, low, close), period)
 
 
 @jit_optional(cache=False)
@@ -668,6 +663,38 @@ def calc_momentum(arr, period=14):
     for i in range(period, n):
         prev = arr[i - period]
         out[i] = 100.0 * arr[i] / prev if prev != 0.0 else 100.0
+    return out
+
+
+@jit_optional(cache=False)
+def calc_rci(close, period=10):
+    """
+    Rank Correlation Index (Spearman rank vs time) in [-100, +100].
+    Uses average rank on ties, zero heap allocations, 100% Numba @njit & Pyodide safe.
+    """
+    n = len(close)
+    out = np.full(n, np.nan)
+    if period < 3 or n < period:
+        return out
+    denom = float(period * (period * period - 1))
+    for i in range(period - 1, n):
+        start = i - period + 1
+        d2 = 0.0
+        for a in range(period):
+            val_a = close[start + a]
+            greater = 0
+            equal = 0
+            for b in range(period):
+                val_b = close[start + b]
+                if val_b > val_a:
+                    greater += 1
+                elif val_b == val_a:
+                    equal += 1
+            price_rank = (greater + 1.0) + (equal - 1.0) * 0.5
+            time_rank = float(period - a)
+            diff = time_rank - price_rank
+            d2 += diff * diff
+        out[i] = (1.0 - (6.0 * d2) / denom) * 100.0
     return out
 
 

@@ -1,4 +1,4 @@
-"""ea-quant-core: Browser-safe & Colab-accelerated quant library (v2.2.0)."""
+"""ea-quant-core: Browser-safe & Colab-accelerated quant library (v2.3.0)."""
 from .compat import jit_optional, USE_JIT
 from .indicators import (
     STANDARD_TIMEFRAMES,
@@ -16,6 +16,7 @@ from .indicators import (
     calc_psar,
     calc_ichimoku,
     calc_supertrend,
+    calc_true_range,
     calc_sma_atr,
     calc_wilder_atr,
     calc_bbands,
@@ -27,13 +28,14 @@ from .indicators import (
     calc_cci,
     calc_wpr,
     calc_momentum,
+    calc_rci,
     calc_daily_vwap,
     calc_obv,
     calc_mfi,
 )
 from .risk import is_in_session, is_friday_cutoff, apply_sl_cap
 
-CORE_VERSION = "2.2.0"
+CORE_VERSION = "2.3.0"
 
 __all__ = [
     "CORE_VERSION",
@@ -54,6 +56,7 @@ __all__ = [
     "calc_psar",
     "calc_ichimoku",
     "calc_supertrend",
+    "calc_true_range",
     "calc_sma_atr",
     "calc_wilder_atr",
     "calc_bbands",
@@ -65,6 +68,7 @@ __all__ = [
     "calc_cci",
     "calc_wpr",
     "calc_momentum",
+    "calc_rci",
     "calc_daily_vwap",
     "calc_obv",
     "calc_mfi",
