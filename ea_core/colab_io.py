@@ -420,3 +420,26 @@ def query_registry(ea_name=None, top_n=20, db_path=REGISTRY_DB):
         q += " LIMIT ?"
         args.append(top_n)
         return pd.read_sql_query(q, con, params=args)
+def bootstrap_stage1(symbol="XAUUSD", start_date="2024-01-01", end_date="2026-12-31", force_reload=False, label="Stage 1 (GitHub)"):
+    """All-in-one Stage 1 initializer: mounts Drive, creates legacy bridge, loads ticks & initializes Registry."""
+    if not os.path.exists("/content/drive/MyDrive"):
+        try:
+            from google.colab import drive
+            drive.mount("/content/drive")
+        except Exception:
+            pass
+
+    # Cầu nối tương thích 100% với các Stage 3/4/5/6 cũ dùng `import _ea_data_core`
+    if os.path.exists("/content"):
+        with open("/content/_ea_data_core.py", "w", encoding="utf-8") as f:
+            f.write("from ea_core import *\nfrom ea_core.colab_io import *\n")
+        if "/content" not in sys.path:
+            sys.path.insert(0, "/content")
+
+    times_ms, bids, asks = load_stage1_ticks(
+        symbol=symbol, start_date=start_date, end_date=end_date, force_reload=force_reload
+    )
+    preflight_check(times_ms, bids, asks, label=label)
+    db_path = init_registry(REGISTRY_DB)
+    print(f"[Registry] Ready at: {db_path}", flush=True)
+    return times_ms, bids, asks
