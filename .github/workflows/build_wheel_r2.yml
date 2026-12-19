@@ -9,7 +9,6 @@ on:
       - "pyproject.toml"
       - "tests/**"
   workflow_dispatch:
-
 jobs:
   build-and-publish:
     runs-on: ubuntu-latest
