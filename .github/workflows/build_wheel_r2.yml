@@ -1,0 +1,62 @@
+name: Test, Build Wheel & Publish to Cloudflare R2
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install build & test tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run Parity Unit Tests
+        run: pytest -v
+
+      - name: Build Pure-Python Wheel (.whl)
+        run: python -m build --wheel
+
+      - name: Upload Wheel Artifact to GitHub
+        uses: actions/upload-artifact@v4
+        with:
+          name: ea-quant-core-wheel
+          path: dist/*.whl
+
+      - name: Publish Wheel to Cloudflare R2 (for Browser Pyodide)
+        if: ${{ secrets.R2_ENDPOINT != '' && secrets.R2_BUCKET != '' }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          pip install -q boto3
+          python - <<'PY'
+          import glob, os, boto3
+          s3 = boto3.client(
+              "s3",
+              endpoint_url=os.environ["R2_ENDPOINT"],
+              aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
+              aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
+              region_name="auto",
+          )
+          bucket = os.environ["R2_BUCKET"]
+          for whl in glob.glob("dist/*.whl"):
+              fname = os.path.basename(whl)
+              for key in (f"wheels/{fname}", "wheels/ea_quant_core-latest-py3-none-any.whl"):
+                  s3.upload_file(whl, bucket, key, ExtraArgs={"ContentType": "application/octet-stream"})
+                  print(f"Uploaded -> s3://{bucket}/{key}")
+          PY
