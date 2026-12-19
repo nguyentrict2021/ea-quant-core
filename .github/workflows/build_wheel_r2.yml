@@ -3,6 +3,10 @@ name: Test, Build Wheel & Publish to Cloudflare R2
 on:
   push:
     branches: ["main"]
+    paths:
+      - "ea_core/**"
+      - "pyproject.toml"
+      - "tests/**"
     tags: ["v*"]
   workflow_dispatch:
 
