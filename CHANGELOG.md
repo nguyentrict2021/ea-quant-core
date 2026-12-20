@@ -1,5 +1,9 @@
 # Changelog — ea-quant-core
 
+## [2.4.1] - 2026-12-20
+### Added
+- Pre-built browser IIFE bundle `dist/ea-quant-core.browser.js` (`window.EAQuantCore`, 17.8 KB) để các trang HTML/JS tĩnh như `NguyenTrader Live Hub` (`sf-integration.js`) dùng trực tiếp từ GitHub/cache mà không cần bundler hay code chỉ báo cục bộ.
+
 ## [2.4.0] - 2026-12-20
 ### Added
 - Bản TypeScript chính thức `ts/indicators.ts` + `ts/index.ts` + `package.json` để các dự án Web (`Strategy_Factory_Web`) cài trực tiếp từ `github:nguyentrict2021/ea-quant-core` và bundle vào Browser Cache.

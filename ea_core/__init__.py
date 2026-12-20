@@ -35,7 +35,7 @@ from .indicators import (
 )
 from .risk import is_in_session, is_friday_cutoff, apply_sl_cap
 
-CORE_VERSION = "2.4.0"
+CORE_VERSION = "2.4.1"
 
 __all__ = [
     "CORE_VERSION",

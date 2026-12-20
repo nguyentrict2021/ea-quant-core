@@ -4,7 +4,7 @@
  * Single Source of Truth hosted at https://github.com/nguyentrict2021/ea-quant-core
  */
 
-export const CORE_VERSION = '2.4.0';
+export const CORE_VERSION = '2.4.1';
 
 export const STANDARD_TIMEFRAMES = {
   M1: 1 * 60_000,
