@@ -4,6 +4,7 @@ import sys
 import gzip
 import json
 import time
+import shutil
 import struct
 import hashlib
 import sqlite3
@@ -15,11 +16,50 @@ import pandas as pd
 
 from . import CORE_VERSION
 
-REGISTRY_DB = (
-    "/content/drive/MyDrive/EA_Reports/EA_Quant_Registry.db"
-    if os.path.exists("/content/drive/MyDrive")
-    else "/content/EA_Quant_Registry.db"
-)
+
+def is_drive_mounted(mount_point="/content/drive"):
+    """Return True only when Google Drive is genuinely mounted (not a fake local folder or stale FUSE)."""
+    mydrive = os.path.join(mount_point, "MyDrive")
+    if not os.path.ismount(mount_point) or not os.path.isdir(mydrive):
+        return False
+    try:
+        return len(os.listdir(mydrive)) > 0
+    except OSError:
+        return False
+
+
+def ensure_drive_mounted(mount_point="/content/drive", verbose=True):
+    """Ensure Google Drive is genuinely mounted; cleans up any fake local /content/drive trap and force-remounts."""
+    if is_drive_mounted(mount_point):
+        return True
+    try:
+        from google.colab import drive
+    except ImportError:
+        return False
+
+    # Remove fake local directory created by a previous failed mount so Colab won't refuse or skip mounting
+    if os.path.exists(mount_point) and not os.path.ismount(mount_point):
+        if verbose:
+            print(f"[Drive Mount] Detected unmounted local folder at {mount_point} -> cleaning up before remount...", flush=True)
+        shutil.rmtree(mount_point, ignore_errors=True)
+
+    try:
+        drive.mount(mount_point, force_remount=True)
+    except Exception as exc:
+        if verbose:
+            print(f"[Drive Mount] Failed to mount Google Drive ({exc}).", flush=True)
+        return False
+
+    return is_drive_mounted(mount_point)
+
+
+def get_registry_db():
+    if is_drive_mounted("/content/drive"):
+        return "/content/drive/MyDrive/EA_Reports/EA_Quant_Registry.db"
+    return "/content/EA_Quant_Registry.db" if os.path.exists("/content") else "EA_Quant_Registry.db"
+
+
+REGISTRY_DB = get_registry_db()
 
 
 def preflight_check(times_ms, bids, asks, label="Stage"):
@@ -62,9 +102,45 @@ def _get_secret(names):
     return None
 
 
-def sync_r2_to_drive_if_needed(symbol="XAUUSD", r2_prefix="ticks/VantageMarkets-Demo/XAUUSD/", drive_dir=None):
+def _get_r2_credentials():
+    ep = _get_secret(["R2_ENDPOINT", "R2_ENDPOINT_URL"])
+    if not ep:
+        acct = _get_secret(["R2_ACCOUNT_ID"])
+        if acct:
+            ep = f"https://{acct}.r2.cloudflarestorage.com"
+    ak = _get_secret(["R2_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"])
+    sk = _get_secret(["R2_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"])
+    bk = _get_secret(["R2_BUCKET", "R2_BUCKET_NAME"])
+    if all([ep, ak, sk, bk]):
+        return ep, ak, sk, bk
+    return None
+
+
+def sync_r2_to_drive_if_needed(symbol="XAUUSD", r2_prefix="ticks/VantageMarkets-Demo/XAUUSD/", drive_dir=None, max_workers=12):
+    r2_creds = _get_r2_credentials()
+
     if drive_dir is None:
-        drive_dir = f"/content/drive/MyDrive/OptimizeDCA_Cache/{symbol}"
+        if ensure_drive_mounted("/content/drive"):
+            drive_dir = f"/content/drive/MyDrive/OptimizeDCA_Cache/{symbol}"
+        elif r2_creds is not None:
+            drive_dir = f"/content/r2_cache/{symbol}" if os.path.exists("/content") else f".r2_cache/{symbol}"
+            print(
+                f"[Drive Mount] Google Drive unavailable -> falling back to R2 local SSD cache: {drive_dir}",
+                flush=True,
+            )
+        else:
+            raise RuntimeError(
+                "Google Drive is NOT mounted and Colab R2 Secrets are not enabled for this notebook.\n"
+                "Fix: Keep the Colab browser tab open and approve the Google Drive mount prompt "
+                "(or toggle Notebook access ON for R2_ENDPOINT/R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET in Colab Secrets)."
+            )
+    elif str(drive_dir).startswith("/content/drive/MyDrive") and not is_drive_mounted("/content/drive"):
+        if not ensure_drive_mounted("/content/drive"):
+            raise RuntimeError(
+                f"Refusing to create local folder under unmounted path '{drive_dir}'. "
+                "Please re-run Stage 1 with the Colab browser tab open to mount Google Drive."
+            )
+
     os.makedirs(drive_dir, exist_ok=True)
     stamp_file = os.path.join(drive_dir, ".last_sync_date.txt")
     today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -72,14 +148,11 @@ def sync_r2_to_drive_if_needed(symbol="XAUUSD", r2_prefix="ticks/VantageMarkets-
         print(f"[R2 Sync] Already synced today ({today_utc}) -> skip.", flush=True)
         return drive_dir
 
-    ep = _get_secret(["R2_ENDPOINT", "R2_ENDPOINT_URL"])
-    ak = _get_secret(["R2_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"])
-    sk = _get_secret(["R2_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"])
-    bk = _get_secret(["R2_BUCKET", "R2_BUCKET_NAME"])
-    if not all([ep, ak, sk, bk]):
+    if r2_creds is None:
         print("[R2 Sync] R2 Secrets not configured -> using Google Drive cache directly.", flush=True)
         return drive_dir
 
+    ep, ak, sk, bk = r2_creds
     try:
         import boto3
     except ImportError:
@@ -89,7 +162,7 @@ def sync_r2_to_drive_if_needed(symbol="XAUUSD", r2_prefix="ticks/VantageMarkets-
 
     s3 = boto3.client("s3", endpoint_url=ep, aws_access_key_id=ak, aws_secret_access_key=sk, region_name="auto")
     paginator = s3.get_paginator("list_objects_v2")
-    downloaded = 0
+    to_download = []
     for page in paginator.paginate(Bucket=bk, Prefix=r2_prefix):
         for obj in page.get("Contents", []):
             key = obj["Key"]
@@ -99,13 +172,22 @@ def sync_r2_to_drive_if_needed(symbol="XAUUSD", r2_prefix="ticks/VantageMarkets-
             dst = os.path.join(drive_dir, fname)
             if os.path.exists(dst) and os.path.getsize(dst) == obj["Size"]:
                 continue
+            to_download.append((key, dst))
+
+    if to_download:
+        def _dl(item):
+            key, dst = item
             tmp = dst + ".tmp"
             s3.download_file(bk, key, tmp)
             os.replace(tmp, dst)
-            downloaded += 1
+            return dst
+
+        with ThreadPoolExecutor(max_workers=max_workers) as ex:
+            list(ex.map(_dl, to_download))
+
     with open(stamp_file, "w") as f:
         f.write(today_utc)
-    print(f"[R2 Sync] Completed ({downloaded} new/updated files).", flush=True)
+    print(f"[R2 Sync] Completed ({len(to_download)} new/updated files -> {drive_dir}).", flush=True)
     return drive_dir
 
 
@@ -423,13 +505,9 @@ def query_registry(ea_name=None, top_n=20, db_path=REGISTRY_DB):
 
 
 def bootstrap_stage1(symbol="XAUUSD", start_date="2024-01-01", end_date="2026-12-31", force_reload=False, label="Stage 1 (GitHub)"):
-    """All-in-one Stage 1 initializer: mounts Drive, creates legacy bridge, loads ticks & initializes Registry."""
-    if not os.path.exists("/content/drive/MyDrive"):
-        try:
-            from google.colab import drive
-            drive.mount("/content/drive")
-        except Exception:
-            pass
+    """All-in-one Stage 1 initializer: mounts Drive safely, creates legacy bridge, loads ticks & initializes Registry."""
+    global REGISTRY_DB
+    ensure_drive_mounted("/content/drive")
 
     if os.path.exists("/content"):
         with open("/content/_ea_data_core.py", "w", encoding="utf-8") as f:
@@ -441,6 +519,7 @@ def bootstrap_stage1(symbol="XAUUSD", start_date="2024-01-01", end_date="2026-12
         symbol=symbol, start_date=start_date, end_date=end_date, force_reload=force_reload
     )
     preflight_check(times_ms, bids, asks, label=label)
+    REGISTRY_DB = get_registry_db()
     db_path = init_registry(REGISTRY_DB)
     print(f"[Registry] Ready at: {db_path}", flush=True)
     return times_ms, bids, asks

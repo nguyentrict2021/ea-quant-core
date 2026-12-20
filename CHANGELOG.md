@@ -1,5 +1,12 @@
 # Changelog — ea-quant-core
 
+## [2.4.2] - 2026-12-20
+### Fixed
+- **Colab Drive Mount Self-Healing (`ea_core/colab_io.py`):** Thêm `is_drive_mounted()` (`os.path.ismount` + kiểm tra `os.listdir`) và `ensure_drive_mounted()` tự động dọn thư mục giả `/content/drive` (do lần mount lỗi trước đó để lại) rồi gọi `drive.mount("/content/drive", force_remount=True)`.
+- **Chặn bẫy tạo thư mục rỗng `/content/drive/MyDrive/...`:** Tuyệt đối không `os.makedirs` dưới `/content/drive/MyDrive` khi Drive chưa mount thật.
+- **R2 Local SSD Fallback (12 luồng song song):** Khi Drive không thể mount (ví dụ đóng trình duyệt) nhưng có Colab Secrets `R2_*` (hỗ trợ cả `R2_ACCOUNT_ID` lẫn `R2_ENDPOINT`), tự động fallback tải song song 12 luồng về `/content/r2_cache/{symbol}`; nếu không có cả hai thì báo `RuntimeError` rõ ràng.
+- Cập nhật `REGISTRY_DB` động qua `get_registry_db()` sau khi mount Drive thành công.
+
 ## [2.4.1] - 2026-12-20
 ### Added
 - Pre-built browser IIFE bundle `dist/ea-quant-core.browser.js` (`window.EAQuantCore`, 17.8 KB) để các trang HTML/JS tĩnh như `NguyenTrader Live Hub` (`sf-integration.js`) dùng trực tiếp từ GitHub/cache mà không cần bundler hay code chỉ báo cục bộ.
