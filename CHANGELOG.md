@@ -1,5 +1,10 @@
 # Changelog — ea-quant-core
 
+## [2.4.0] - 2026-12-20
+### Added
+- Bản TypeScript chính thức `ts/indicators.ts` + `ts/index.ts` + `package.json` để các dự án Web (`Strategy_Factory_Web`) cài trực tiếp từ `github:nguyentrict2021/ea-quant-core` và bundle vào Browser Cache.
+- Bài test đối chiếu tự động xuyên ngôn ngữ `tests/test_ts_py_parity.mjs`: xác thực 35 chuỗi đầu ra giữa Python `ea_core/indicators.py` và TypeScript `ts/indicators.ts` khớp 1:1 với sai số `< 1e-10`.
+
 ## [2.3.0] - 2026-12-20
 ### Added
 - `calc_rci(close, period=10)` trong `ea_core/indicators.py`: Rank Correlation Index (Spearman rank vs time, `[-100, +100]`, xử lý tie bằng average rank, zero-allocation, tương thích 100% Numba `@njit` và Pyodide).

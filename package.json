@@ -1,0 +1,23 @@
+{
+  "name": "ea-quant-core",
+  "version": "2.4.0",
+  "description": "Shared Python + TypeScript quant indicators with 1:1 MT5/TradingView parity (< 1e-10 diff between Python & TS).",
+  "type": "module",
+  "main": "./ts/index.ts",
+  "types": "./ts/index.ts",
+  "exports": {
+    ".": {
+      "types": "./ts/index.ts",
+      "default": "./ts/index.ts"
+    },
+    "./indicators": {
+      "types": "./ts/indicators.ts",
+      "default": "./ts/indicators.ts"
+    }
+  },
+  "files": [
+    "ts/",
+    "README.md",
+    "CHANGELOG.md"
+  ]
+}

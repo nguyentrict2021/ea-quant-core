@@ -1,4 +1,4 @@
-"""ea-quant-core: Browser-safe & Colab-accelerated quant library (v2.3.0)."""
+"""ea-quant-core: Browser-safe & Colab-accelerated quant library (v2.4.0)."""
 from .compat import jit_optional, USE_JIT
 from .indicators import (
     STANDARD_TIMEFRAMES,
@@ -35,7 +35,7 @@ from .indicators import (
 )
 from .risk import is_in_session, is_friday_cutoff, apply_sl_cap
 
-CORE_VERSION = "2.3.0"
+CORE_VERSION = "2.4.0"
 
 __all__ = [
     "CORE_VERSION",
