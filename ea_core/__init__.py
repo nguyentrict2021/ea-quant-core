@@ -34,8 +34,9 @@ from .indicators import (
     calc_mfi,
 )
 from .risk import is_in_session, is_friday_cutoff, apply_sl_cap
+from .zscore_lab import calc_mt5_zscore, run_zscore_lab
 
-CORE_VERSION = "2.4.2"
+CORE_VERSION = "2.5.0"
 
 __all__ = [
     "CORE_VERSION",
@@ -75,4 +76,6 @@ __all__ = [
     "is_in_session",
     "is_friday_cutoff",
     "apply_sl_cap",
+    "calc_mt5_zscore",
+    "run_zscore_lab",
 ]

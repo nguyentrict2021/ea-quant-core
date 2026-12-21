@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ea-quant-core"
-version = "2.4.2"
+version = "2.5.0"
 description = "Shared Python quant core (MQL5/TV parity indicators, risk, Colab 3-tier tick loader & SQLite registry) for Google Colab (Numba) and Browser Web (Pyodide)."
 readme = "README.md"
 requires-python = ">=3.10"

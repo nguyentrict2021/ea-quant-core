@@ -523,3 +523,7 @@ def bootstrap_stage1(symbol="XAUUSD", start_date="2024-01-01", end_date="2026-12
     db_path = init_registry(REGISTRY_DB)
     print(f"[Registry] Ready at: {db_path}", flush=True)
     return times_ms, bids, asks
+
+
+from .zscore_lab import calc_mt5_zscore, run_zscore_lab
+
