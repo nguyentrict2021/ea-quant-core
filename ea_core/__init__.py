@@ -35,7 +35,7 @@ from .indicators import (
 )
 from .risk import is_in_session, is_friday_cutoff, apply_sl_cap
 from .zscore_lab import calc_mt5_zscore, run_zscore_lab
-
+from .stats_lab import calc_tstat_sqn, run_stats_lab
 CORE_VERSION = "2.5.0"
 
 __all__ = [
