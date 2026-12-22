@@ -3,7 +3,6 @@ from __future__ import annotations
 import math
 from typing import Any
 import numpy as np
-import pandas as pd
 
 
 def calc_tstat_sqn(pnls: Any) -> dict[str, Any]:
@@ -69,11 +68,29 @@ def calc_tstat_sqn(pnls: Any) -> dict[str, Any]:
     }
 
 
-def run_stats_lab(trades_df: pd.DataFrame, pnl_col: str = "PnL") -> dict[str, Any]:
-    """Wrapper tiện dụng cho Colab nhận DataFrame lệnh (tự fallback sang cột Profit)."""
-    if trades_df is None or len(trades_df) == 0:
+def run_stats_lab(trades_obj: Any, pnl_col: str = "PnL") -> dict[str, Any]:
+    """Wrapper cho Colab/CI: nhận DataFrame, dict cột, hoặc mảng/list PnL."""
+    if trades_obj is None:
         return calc_tstat_sqn([])
-    col = pnl_col if pnl_col in trades_df.columns else ("Profit" if "Profit" in trades_df.columns else None)
-    if col is None:
-        raise KeyError(f"Không tìm thấy cột '{pnl_col}' hoặc 'Profit' trong trades_df.")
-    return calc_tstat_sqn(trades_df[col].to_numpy())
+
+    if isinstance(trades_obj, dict):
+        for col in (pnl_col, "PnL", "Profit", "pnl", "profit"):
+            if col in trades_obj:
+                return calc_tstat_sqn(trades_obj[col])
+        raise KeyError(f"Không tìm thấy cột '{pnl_col}' hoặc 'Profit' trong trades_obj.")
+
+    # Hỗ trợ pandas DataFrame/Series qua duck-typing (không ép import pandas ở top-level)
+    columns = getattr(trades_obj, "columns", None)
+    if columns is not None:
+        if len(trades_obj) == 0:
+            return calc_tstat_sqn([])
+        col = (
+            pnl_col
+            if pnl_col in columns
+            else ("Profit" if "Profit" in columns else None)
+        )
+        if col is None:
+            raise KeyError(f"Không tìm thấy cột '{pnl_col}' hoặc 'Profit' trong trades_df.")
+        return calc_tstat_sqn(np.asarray(trades_obj[col].to_numpy(), dtype=np.float64))
+
+    return calc_tstat_sqn(trades_obj)
