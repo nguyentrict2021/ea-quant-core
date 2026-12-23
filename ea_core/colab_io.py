@@ -523,7 +523,34 @@ def bootstrap_stage1(symbol="XAUUSD", start_date="2024-01-01", end_date="2026-12
     db_path = init_registry(REGISTRY_DB)
     print(f"[Registry] Ready at: {db_path}", flush=True)
     return times_ms, bids, asks
-
+# Thêm vào ea_core/colab_io.py
+def init_stage1(
+    ea_name: str,
+    ea_version: str = "v1.00",
+    symbol: str = "XAUUSD",
+    target_tf: str = "M5",
+    date_from: str = "2024-01-01",
+    date_to: str = "2026-12-31",
+    force_reload: bool = False,
+):
+    from . import CORE_VERSION
+    times_ms, bids, asks = bootstrap_stage1(
+        symbol=symbol,
+        start_date=date_from,
+        end_date=date_to,
+        force_reload=force_reload,
+        label=f"Stage 1 (GitHub ea_core v{CORE_VERSION})",
+    )
+    print(f"[Stage 1 Ready] {ea_name} {ea_version} | ea_core v{CORE_VERSION} | {symbol} | Target={target_tf} | {len(times_ms):,} ticks loaded.")
+    return {
+        "EA_NAME": ea_name,
+        "EA_VERSION": ea_version,
+        "SYMBOL": symbol,
+        "TARGET_TF": target_tf,
+        "times_ms": times_ms,
+        "bids": bids,
+        "asks": asks,
+    }
 
 from .zscore_lab import calc_mt5_zscore, run_zscore_lab
 
