@@ -771,7 +771,7 @@ def calc_mfi(high, low, close, vol, period=14):
     return out
 
 
-@njit(cache=False)
+@jit_optional(cache=False)
 def calc_intraday_vwap(bar_open_ms: np.ndarray, highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, vols: np.ndarray):
     n = len(closes)
     vwap = np.full(n, np.nan, dtype=np.float64)
@@ -792,7 +792,7 @@ def calc_intraday_vwap(bar_open_ms: np.ndarray, highs: np.ndarray, lows: np.ndar
     return vwap
 
 
-@njit(cache=False)
+@jit_optional(cache=False)
 def calc_pcr_proxy_pv(opens: np.ndarray, highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, lookback: int = 14):
     n = len(closes)
     pcr = np.full(n, 1.0, dtype=np.float64)
