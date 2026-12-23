@@ -769,3 +769,45 @@ def calc_mfi(high, low, close, vol, period=14):
         else:
             out[i] = 100.0 - (100.0 / (1.0 + sp / sn))
     return out
+
+
+@njit(cache=False)
+def calc_intraday_vwap(bar_open_ms: np.ndarray, highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, vols: np.ndarray):
+    n = len(closes)
+    vwap = np.full(n, np.nan, dtype=np.float64)
+    cum_pv = 0.0
+    cum_v = 0.0
+    prev_day = np.int64(-1)
+    for i in range(n):
+        day = bar_open_ms[i] // 86_400_000
+        if day != prev_day:
+            cum_pv = 0.0
+            cum_v = 0.0
+            prev_day = day
+        tp = (highs[i] + lows[i] + closes[i]) / 3.0
+        v = vols[i] if vols[i] > 0.0 else 1.0
+        cum_pv += tp * v
+        cum_v += v
+        vwap[i] = cum_pv / cum_v if cum_v > 0.0 else closes[i]
+    return vwap
+
+
+@njit(cache=False)
+def calc_pcr_proxy_pv(opens: np.ndarray, highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, lookback: int = 14):
+    n = len(closes)
+    pcr = np.full(n, 1.0, dtype=np.float64)
+    up_w = np.empty(n, dtype=np.float64)
+    dn_w = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        rng = max(1e-9, highs[i] - lows[i])
+        up_w[i] = max(0.0, closes[i] - lows[i]) / rng
+        dn_w[i] = max(0.0, highs[i] - closes[i]) / rng
+    for i in range(n):
+        s = max(0, i - lookback + 1)
+        su = 0.0
+        sd = 0.0
+        for j in range(s, i + 1):
+            su += up_w[j]
+            sd += dn_w[j]
+        pcr[i] = sd / max(1e-6, su)
+    return pcr
