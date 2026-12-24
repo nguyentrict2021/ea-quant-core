@@ -1,12 +1,18 @@
-"""Universal pipeline validator for ea-quant-core projects.
+"""Universal pipeline validator & Experiment Tracker for ea-quant-core projects.
 Khi thêm Stage mới hoặc quy tắc kiểm tra mới, chỉ cần cập nhật PIPELINE_STAGES ở đây.
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 
 try:
@@ -17,10 +23,12 @@ except ImportError:
 
 DEFAULT_MASTER_CSV_DRIVE = "/content/drive/MyDrive/EA_Reports/EA_Quant_Pipeline_Master.csv"
 DEFAULT_MASTER_CSV_LOCAL = "/content/EA_Quant_Pipeline_Master.csv"
+DEFAULT_EXPERIMENTS_CSV_DRIVE = "/content/drive/MyDrive/EA_Reports/EA_Quant_Experiments.csv"
+DEFAULT_EXPERIMENTS_CSV_LOCAL = "/content/EA_Quant_Experiments.csv"
 
 
-def _get_master_csv_path(ns: dict) -> str:
-    if ns.get("MASTER_CSV_PATH"):
+def _get_master_csv_path(ns: Optional[dict] = None) -> str:
+    if ns and ns.get("MASTER_CSV_PATH"):
         return str(ns["MASTER_CSV_PATH"])
     try:
         from .colab_io import is_drive_mounted
@@ -31,8 +39,211 @@ def _get_master_csv_path(ns: dict) -> str:
     return DEFAULT_MASTER_CSV_LOCAL if os.path.exists("/content") else "EA_Quant_Pipeline_Master.csv"
 
 
+def get_experiments_csv_path(custom_path: Optional[str] = None) -> str:
+    if custom_path:
+        return str(custom_path)
+    try:
+        from .colab_io import is_drive_mounted
+        if is_drive_mounted("/content/drive"):
+            return DEFAULT_EXPERIMENTS_CSV_DRIVE
+    except Exception:
+        pass
+    return DEFAULT_EXPERIMENTS_CSV_LOCAL if os.path.exists("/content") else "EA_Quant_Experiments.csv"
+
+
+# ---------------------------------------------------------------------------
+# EXPERIMENT TRACKER (Hybrid Schema: Cột cố định + Params_JSON mở)
+# ---------------------------------------------------------------------------
+def log_experiment(
+    ea_name: str,
+    symbol: str,
+    tf: str,
+    exp_id: str,
+    metrics: Dict[str, Any],
+    *,
+    category: str = "LAB",
+    is_base: bool = False,
+    params: Optional[Dict[str, Any]] = None,
+    note: str = "",
+    decision: str = "TEST",
+    csv_path: Optional[str] = None,
+) -> str:
+    """Ghi hoặc cập nhật (upsert) 1 phương án A/B/C vào file CSV thí nghiệm dùng chung.
+    Khóa chống trùng: (EA_Name, TF, Exp_ID).
+    """
+    path = get_experiments_csv_path(csv_path)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+
+    row = {
+        "EA_Name": str(ea_name),
+        "Symbol": str(symbol),
+        "TF": str(tf),
+        "Exp_ID": str(exp_id),
+        "Category": str(category).upper(),
+        "Is_Base": bool(is_base),
+        "Net_Profit": round(float(metrics.get("Net_Profit", 0.0)), 2),
+        "Max_DD": round(float(metrics.get("Max_DD", 0.0)), 2),
+        "RF": round(float(metrics.get("RF", 0.0)), 3),
+        "PF": round(float(metrics.get("PF", 0.0)), 3),
+        "Trades": int(metrics.get("Trades", 0)),
+        "Winrate": round(float(metrics.get("Winrate", 0.0)), 2),
+        "Params_JSON": json.dumps(params or {}, ensure_ascii=False, sort_keys=True),
+        "Note": str(note),
+        "Decision": str(decision).upper(),
+        "Updated_UTC": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+    new_df = pd.DataFrame([row])
+    if os.path.exists(path):
+        old_df = pd.read_csv(path)
+        mask = (
+            (old_df["EA_Name"].astype(str) == row["EA_Name"])
+            & (old_df["TF"].astype(str) == row["TF"])
+            & (old_df["Exp_ID"].astype(str) == row["Exp_ID"])
+        )
+        # Nếu đánh dấu is_base=True mới -> hạ cờ base cũ của cùng EA/TF
+        if is_base:
+            ea_tf_mask = (old_df["EA_Name"].astype(str) == row["EA_Name"]) & (old_df["TF"].astype(str) == row["TF"])
+            old_df.loc[ea_tf_mask, "Is_Base"] = False
+        merged = pd.concat([old_df[~mask], new_df], ignore_index=True)
+    else:
+        merged = new_df
+
+    merged.to_csv(path, index=False, encoding="utf-8-sig")
+    return path
+
+
+def load_experiments(
+    ea_name: Optional[str] = None,
+    tf: Optional[str] = None,
+    csv_path: Optional[str] = None,
+) -> pd.DataFrame:
+    path = get_experiments_csv_path(csv_path)
+    if not os.path.exists(path):
+        return pd.DataFrame()
+    df = pd.read_csv(path)
+    if ea_name:
+        df = df[df["EA_Name"].astype(str) == str(ea_name)]
+    if tf:
+        df = df[df["TF"].astype(str) == str(tf)]
+    return df.reset_index(drop=True)
+
+
+def plot_experiments_compare(
+    ea_name: str,
+    tf: Optional[str] = None,
+    csv_path: Optional[str] = None,
+    save_png: Optional[str] = None,
+    show_table: bool = True,
+) -> pd.DataFrame:
+    """Vẽ 2 biểu đồ so sánh trực quan các phương án A/B/C so với BASE:
+    1. Cột ngang ΔRF so với BASE.
+    2. Scatter Max_DD (X) vs Net_Profit (Y).
+    """
+    df = load_experiments(ea_name=ea_name, tf=tf, csv_path=csv_path)
+    if df.empty:
+        print(f"ℹ️ [Experiments] Chưa có bản ghi nào cho [{ea_name}] trong {get_experiments_csv_path(csv_path)}")
+        return df
+
+    # Xác định dòng Base (ưu tiên Is_Base=True, nếu không lấy dòng đầu tiên)
+    base_rows = df[df["Is_Base"].astype(str).str.lower() == "true"]
+    base = base_rows.iloc[0] if not base_rows.empty else df.iloc[0]
+    base_rf = float(base["RF"])
+    base_net = float(base["Net_Profit"])
+    base_dd = float(base["Max_DD"])
+
+    df = df.copy()
+    df["ΔRF_vs_Base"] = np.round(df["RF"].astype(float) - base_rf, 3)
+    df["ΔNet_vs_Base"] = np.round(df["Net_Profit"].astype(float) - base_net, 2)
+    df["ΔDD_vs_Base"] = np.round(df["Max_DD"].astype(float) - base_dd, 2)
+
+    df_plot = df.sort_values("ΔRF_vs_Base", ascending=True).reset_index(drop=True)
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.2, max(4.2, 0.55 * len(df_plot) + 2.2)), facecolor="#0d1117")
+    ax1.set_facecolor("#161b22")
+    ax2.set_facecolor("#161b22")
+
+    # Biểu đồ 1: ΔRF vs BASE
+    colors = []
+    for _, r in df_plot.iterrows():
+        if str(r["Exp_ID"]) == str(base["Exp_ID"]):
+            colors.append("#ffd740")
+        elif r["ΔRF_vs_Base"] >= 0:
+            colors.append("#00e676")
+        else:
+            colors.append("#ff5252")
+
+    ax1.barh(df_plot["Exp_ID"].astype(str), df_plot["ΔRF_vs_Base"], color=colors, height=0.58)
+    ax1.axvline(0.0, color="#8b949e", ls="--", lw=1.0)
+    ax1.set_title(f"ΔRF so với BASE [{base['Exp_ID']}] (RF={base_rf:.3f})", color="#ffd740", fontsize=11, fontweight="bold")
+    ax1.set_xlabel("ΔRF (lớn hơn 0 là tốt hơn Base)", color="#c9d1d9", fontsize=9)
+    ax1.tick_params(colors="#e6edf3", labelsize=8.5)
+    ax1.grid(axis="x", color="#30363d", alpha=0.5)
+    for i, (_, r) in enumerate(df_plot.iterrows()):
+        x_val = float(r["ΔRF_vs_Base"])
+        ha = "left" if x_val >= 0 else "right"
+        pad = 0.02 if x_val >= 0 else -0.02
+        ax1.text(x_val + pad, i, f"{x_val:+.3f} (RF={r['RF']:.2f})", color="#e6edf3", va="center", ha=ha, fontsize=7.8)
+
+    # Biểu đồ 2: Scatter Max_DD vs Net_Profit
+    for _, r in df.iterrows():
+        is_b = str(r["Exp_ID"]) == str(base["Exp_ID"])
+        is_final = str(r["Decision"]).upper() == "FINAL_MQ5"
+        c = "#ffd740" if is_b else ("#00e5ff" if is_final else ("#00e676" if float(r["RF"]) >= base_rf else "#ff5252"))
+        sz = 160 if (is_b or is_final) else 95
+        marker = "*" if is_final else "o"
+        ax2.scatter(float(r["Max_DD"]), float(r["Net_Profit"]), s=sz, color=c, marker=marker, edgecolors="#e6edf3", linewidths=0.8, zorder=5)
+        ax2.annotate(
+            f"{r['Exp_ID']}\n(RF={r['RF']:.2f})",
+            (float(r["Max_DD"]), float(r["Net_Profit"])),
+            xytext=(6, 4),
+            textcoords="offset points",
+            color="#e6edf3",
+            fontsize=7.6,
+        )
+    ax2.set_title("Max DD ($) vs Net Profit ($) — Góc trên-trái là tối ưu", color="#00e5ff", fontsize=11, fontweight="bold")
+    ax2.set_xlabel("Max Drawdown ($) — Càng nhỏ càng tốt", color="#c9d1d9", fontsize=9)
+    ax2.set_ylabel("Net Profit ($) — Càng cao càng tốt", color="#c9d1d9", fontsize=9)
+    ax2.tick_params(colors="#e6edf3", labelsize=8.5)
+    ax2.grid(color="#30363d", alpha=0.5)
+
+    fig.suptitle(f"SO SÁNH PHƯƠNG ÁN A/B/C — {ea_name}" + (f" ({tf})" if tf else ""), color="#e6edf3", fontsize=12.5, fontweight="bold", y=0.98)
+    plt.tight_layout(rect=[0, 0, 1, 0.94])
+
+    if save_png:
+        os.makedirs(os.path.dirname(save_png) or ".", exist_ok=True)
+        fig.savefig(save_png, dpi=125, facecolor="#0d1117")
+    plt.show()
+    plt.close(fig)
+
+    best_row = df.sort_values("RF", ascending=False).iloc[0]
+    finals = df[df["Decision"].astype(str).str.upper() == "FINAL_MQ5"]
+    final_txt = (
+        f" | Chốt MQ5: {finals.iloc[0]['Exp_ID']} (RF={finals.iloc[0]['RF']:.3f})"
+        if not finals.empty else ""
+    )
+    print(f"🏆 Best RF: {best_row['Exp_ID']} (RF={best_row['RF']:.3f}, ΔRF={best_row['ΔRF_vs_Base']:+.3f} vs {base['Exp_ID']}){final_txt}")
+
+    if show_table:
+        show_cols = [c for c in ["Exp_ID", "Category", "Decision", "Net_Profit", "Max_DD", "RF", "PF", "Trades", "Winrate", "ΔNet_vs_Base", "ΔDD_vs_Base", "ΔRF_vs_Base", "Note"] if c in df.columns]
+        try:
+            from . import ui
+            ui.render_table(
+                df[show_cols].sort_values("RF", ascending=False),
+                title=f"📊 EXPERIMENT TRACKER — {ea_name}",
+                subtitle=f"File chung: {get_experiments_csv_path(csv_path)} | Base: {base['Exp_ID']}",
+                left_cols=["Exp_ID", "Category", "Decision", "Note"],
+                wrap_cols=["Note"],
+            )
+        except Exception:
+            print(df[show_cols].sort_values("RF", ascending=False).to_string(index=False))
+    return df
+
+
+# ---------------------------------------------------------------------------
+# CÁC HÀM KIỂM TRA PIPELINE
+# ---------------------------------------------------------------------------
 def _check_drive_write(ns: dict) -> bool:
-    """Kiểm tra folder project tồn tại và có quyền ghi thực tế trên Drive."""
     pdir = ns.get("PROJECT_DIR")
     if not pdir or not os.path.isdir(pdir):
         return False
@@ -59,15 +270,11 @@ def _count_project_files(ns: dict) -> str:
         ("logs", (".txt", ".html", ".csv")),
     ]:
         d = os.path.join(pdir, sub)
-        if os.path.isdir(d):
-            counts[sub] = sum(1 for fn in os.listdir(d) if fn.lower().endswith(exts))
-        else:
-            counts[sub] = 0
+        counts[sub] = sum(1 for fn in os.listdir(d) if fn.lower().endswith(exts)) if os.path.isdir(d) else 0
     return ", ".join(f"{k}:{v}" for k, v in counts.items())
 
 
 def _find_html_pdf(ns: dict):
-    """Tìm file HTML và PDF thực tế từ biến res_s6 / html_path / pdf_path hoặc trong reports/."""
     html_files, pdf_files = [], []
     res_s6 = ns.get("res_s6")
     if isinstance(res_s6, dict):
@@ -76,12 +283,10 @@ def _find_html_pdf(ns: dict):
             html_files.append(hp)
         if pp and os.path.isfile(pp):
             pdf_files.append(pp)
-
     for k, target in [("html_path", html_files), ("pdf_path", pdf_files)]:
         p = ns.get(k)
         if p and os.path.isfile(p) and p not in target:
             target.append(p)
-
     pdir = ns.get("PROJECT_DIR")
     if pdir and os.path.isdir(pdir):
         rdir = os.path.join(pdir, "reports")
@@ -108,27 +313,21 @@ def _html_pdf_info(ns: dict) -> str:
 
 
 def _check_registry_db(ns: dict) -> bool:
-    """Kiểm tra SQLite EA_Quant_Registry.db có bảng backtest_runs và bản ghi EA hiện tại."""
     try:
         from .colab_io import get_registry_db
         db_path = ns.get("REGISTRY_DB") or get_registry_db()
     except Exception:
         db_path = ns.get("REGISTRY_DB") or "/content/drive/MyDrive/EA_Reports/EA_Quant_Registry.db"
-
     if not db_path or not os.path.exists(db_path):
         return False
     try:
         with sqlite3.connect(db_path) as con:
-            tbl = con.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='backtest_runs'"
-            ).fetchone()
+            tbl = con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='backtest_runs'").fetchone()
             if not tbl:
                 return False
             ea = ns.get("EA_NAME") or ns.get("PROJECT_NAME")
             if ea:
-                cnt = con.execute(
-                    "SELECT COUNT(*) FROM backtest_runs WHERE ea_name = ?", (str(ea),)
-                ).fetchone()[0]
+                cnt = con.execute("SELECT COUNT(*) FROM backtest_runs WHERE ea_name = ?", (str(ea),)).fetchone()[0]
                 return cnt > 0
             return True
     except Exception:
@@ -141,142 +340,56 @@ def _registry_info(ns: dict) -> str:
         db_path = ns.get("REGISTRY_DB") or get_registry_db()
     except Exception:
         db_path = ns.get("REGISTRY_DB") or "/content/drive/MyDrive/EA_Reports/EA_Quant_Registry.db"
-
     if not db_path or not os.path.exists(db_path):
         return f"Chưa thấy DB: {db_path}"
     try:
         ea = ns.get("EA_NAME") or ns.get("PROJECT_NAME")
         with sqlite3.connect(db_path) as con:
             total = con.execute("SELECT COUNT(*) FROM backtest_runs").fetchone()[0]
-            ea_cnt = con.execute(
-                "SELECT COUNT(*) FROM backtest_runs WHERE ea_name = ?", (str(ea),)
-            ).fetchone()[0] if ea else total
+            ea_cnt = con.execute("SELECT COUNT(*) FROM backtest_runs WHERE ea_name = ?", (str(ea),)).fetchone()[0] if ea else total
         return f"DB OK | Tổng: {total} runs | {ea}: {ea_cnt} runs"
     except Exception as exc:
         return f"Lỗi đọc DB: {exc}"
 
 
 def upsert_master_csv(ns: dict, status_df: pd.DataFrame) -> str:
-    """Ghi (upsert) trạng thái pipeline của EA hiện tại vào file CSV tổng trên Google Drive."""
     csv_path = _get_master_csv_path(ns)
     os.makedirs(os.path.dirname(csv_path) or ".", exist_ok=True)
-
     ea_name = str(ns.get("EA_NAME") or ns.get("PROJECT_NAME") or "Unknown_EA")
     res_s6 = ns.get("res_s6") if isinstance(ns.get("res_s6"), dict) else {}
     metrics = res_s6.get("metrics") or {}
     pass_cnt = int((status_df["Trạng thái"] == "✅ PASS").sum())
     miss_req = int((status_df["Trạng thái"] == "❌ MISSING").sum())
-    total_cnt = len(status_df)
     missing_list = status_df.loc[status_df["Trạng thái"] == "❌ MISSING", "Stage"].tolist()
-
     row = {
-        "EA_Name": ea_name,
-        "Symbol": str(ns.get("SYMBOL", "")),
-        "TF": str(ns.get("TARGET_TF", "")),
-        "Passed": f"{pass_cnt}/{total_cnt}",
+        "EA_Name": ea_name, "Symbol": str(ns.get("SYMBOL", "")), "TF": str(ns.get("TARGET_TF", "")),
+        "Passed": f"{pass_cnt}/{len(status_df)}",
         "Missing_Required": ", ".join(missing_list) if missing_list else "NONE",
         "Verdict": "PASS" if miss_req == 0 else "INCOMPLETE",
-        "Net_Profit": metrics.get("Net_Profit", ""),
-        "Max_DD": metrics.get("Max_DD", ""),
-        "RF": metrics.get("RF", ""),
-        "PF": metrics.get("PF", ""),
-        "Trades": metrics.get("Trades", ""),
+        "Net_Profit": metrics.get("Net_Profit", ""), "Max_DD": metrics.get("Max_DD", ""),
+        "RF": metrics.get("RF", ""), "PF": metrics.get("PF", ""), "Trades": metrics.get("Trades", ""),
         "Updated_UTC": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
     }
-
     new_df = pd.DataFrame([row])
     if os.path.exists(csv_path):
         old_df = pd.read_csv(csv_path)
-        old_df = old_df[old_df["EA_Name"] != ea_name]
-        merged = pd.concat([old_df, new_df], ignore_index=True)
+        merged = pd.concat([old_df[old_df["EA_Name"] != ea_name], new_df], ignore_index=True)
     else:
         merged = new_df
     merged.to_csv(csv_path, index=False, encoding="utf-8-sig")
     return csv_path
 
 
-# ---------------------------------------------------------------------------
-# NGUỒN SỰ THẬT DUY NHẤT (Single Source of Truth) CHO TOÀN BỘ PROJECT
-# ---------------------------------------------------------------------------
 PIPELINE_STAGES: List[Dict[str, Any]] = [
-    {
-        "stage": "Stage 1",
-        "name": "Bootstrap & Tick Data",
-        "required": True,
-        "vars_any": [],
-        "vars_all": ["times_ms", "bids", "asks", "PROJECT_DIR"],
-        "hint": "Chạy init_stage1() để nạp tick & tạo thư mục project trên Drive.",
-    },
-    {
-        "stage": "Stage 2",
-        "name": "Strategy Simulation",
-        "required": True,
-        "vars_any": ["colab_trades_df"],
-        "vars_all": [],
-        "hint": "Chạy mô phỏng chiến lược để tạo colab_trades_df.",
-    },
-    {
-        "stage": "Stage 3",
-        "name": "A/B Lab & Filter Sweep",
-        "required": True,
-        "vars_any": ["ab_df", "ab_results_df", "lab_df", "summary"],
-        "vars_all": [],
-        "hint": "Chạy so sánh A/B hoặc tối ưu biến thể.",
-    },
-    {
-        "stage": "Stage 4",
-        "name": "MT5 Parity Audit",
-        "required": False,
-        "vars_any": ["mt5_parity_summary", "parity_df", "parity_report"],
-        "vars_all": [],
-        "hint": "Đối chiếu lệnh Colab với file HTML từ MT5 Strategy Tester.",
-    },
-    {
-        "stage": "Stage 5",
-        "name": "WFO & Monte Carlo",
-        "required": True,
-        "vars_any": ["mc_stats", "mc_summary", "wfo_df", "wfo_results"],
-        "vars_all": [],
-        "hint": "Chạy Walk-Forward Optimization và 5,000 vòng Monte Carlo.",
-    },
-    {
-        "stage": "Stage 6",
-        "name": "Release Report (HTML/PDF/.set)",
-        "required": True,
-        "vars_any": ["res_s6", "html_path", "pdf_path"],
-        "vars_all": [],
-        "hint": "Chạy ea_core.stage6.run_stage6_release() để xuất báo cáo chuẩn.",
-    },
-    {
-        "stage": "Check HTML/PDF",
-        "name": "Kiểm tra đủ file HTML & PDF",
-        "required": True,
-        "vars_any": [],
-        "vars_all": [],
-        "check_fn": _check_html_pdf_ready,
-        "info_fn": _html_pdf_info,
-        "hint": "Chạy Stage 6 để xuất đủ ít nhất 1 file .html và 1 file .pdf.",
-    },
-    {
-        "stage": "Check Drive",
-        "name": "Kiểm tra ghi file vào Drive",
-        "required": True,
-        "vars_any": [],
-        "vars_all": ["PROJECT_DIR"],
-        "check_fn": _check_drive_write,
-        "info_fn": _count_project_files,
-        "hint": "Kiểm tra lại Drive mount (ensure_drive_mounted) và quyền ghi vào PROJECT_DIR.",
-    },
-    {
-        "stage": "Check Registry",
-        "name": "Kiểm tra ghi vào Registry DB",
-        "required": True,
-        "vars_any": [],
-        "vars_all": [],
-        "check_fn": _check_registry_db,
-        "info_fn": _registry_info,
-        "hint": "Chạy Stage 6 hoặc log_backtest_run() để ghi kết quả EA hiện tại vào EA_Quant_Registry.db.",
-    },
+    {"stage": "Stage 1", "name": "Bootstrap & Tick Data", "required": True, "vars_any": [], "vars_all": ["times_ms", "bids", "asks", "PROJECT_DIR"], "hint": "Chạy init_stage1() để nạp tick & tạo thư mục project trên Drive."},
+    {"stage": "Stage 2", "name": "Strategy Simulation", "required": True, "vars_any": ["colab_trades_df"], "vars_all": [], "hint": "Chạy mô phỏng chiến lược để tạo colab_trades_df."},
+    {"stage": "Stage 3", "name": "A/B Lab & Filter Sweep", "required": True, "vars_any": ["ab_df", "ab_results_df", "lab_df", "summary"], "vars_all": [], "hint": "Chạy so sánh A/B hoặc tối ưu biến thể."},
+    {"stage": "Stage 4", "name": "MT5 Parity Audit", "required": False, "vars_any": ["mt5_parity_summary", "parity_df", "parity_report"], "vars_all": [], "hint": "Đối chiếu lệnh Colab với file HTML từ MT5 Strategy Tester."},
+    {"stage": "Stage 5", "name": "WFO & Monte Carlo", "required": True, "vars_any": ["mc_stats", "mc_summary", "wfo_df", "wfo_results"], "vars_all": [], "hint": "Chạy Walk-Forward Optimization và 5,000 vòng Monte Carlo."},
+    {"stage": "Stage 6", "name": "Release Report (HTML/PDF/.set)", "required": True, "vars_any": ["res_s6", "html_path", "pdf_path"], "vars_all": [], "hint": "Chạy ea_core.stage6.run_stage6_release() để xuất báo cáo chuẩn."},
+    {"stage": "Check HTML/PDF", "name": "Kiểm tra đủ file HTML & PDF", "required": True, "vars_any": [], "vars_all": [], "check_fn": _check_html_pdf_ready, "info_fn": _html_pdf_info, "hint": "Chạy Stage 6 để xuất đủ ít nhất 1 file .html và 1 file .pdf."},
+    {"stage": "Check Drive", "name": "Kiểm tra ghi file vào Drive", "required": True, "vars_any": [], "vars_all": ["PROJECT_DIR"], "check_fn": _check_drive_write, "info_fn": _count_project_files, "hint": "Kiểm tra lại Drive mount (ensure_drive_mounted) và quyền ghi vào PROJECT_DIR."},
+    {"stage": "Check Registry", "name": "Kiểm tra ghi vào Registry DB", "required": True, "vars_any": [], "vars_all": [], "check_fn": _check_registry_db, "info_fn": _registry_info, "hint": "Chạy Stage 6 hoặc log_backtest_run() để ghi kết quả EA hiện tại vào EA_Quant_Registry.db."},
 ]
 
 
@@ -296,9 +409,10 @@ def check_pipeline(
     stages: Optional[List[Dict[str, Any]]] = None,
     custom_stages: Optional[List[Dict[str, Any]]] = None,
     write_master_csv: bool = True,
+    show_experiments: bool = True,
     render_ui: bool = True,
 ) -> pd.DataFrame:
-    """Kiểm tra toàn bộ notebook theo quy trình chuẩn PIPELINE_STAGES & ghi CSV tổng."""
+    """Kiểm tra toàn bộ notebook theo quy trình chuẩn PIPELINE_STAGES, ghi CSV tổng & vẽ biểu đồ A/B/C."""
     spec = list(stages if stages is not None else PIPELINE_STAGES)
     if custom_stages:
         spec.extend(custom_stages)
@@ -306,12 +420,11 @@ def check_pipeline(
     rows = []
     pass_cnt = 0
     miss_req = 0
-
     for item in spec:
         v_all = item.get("vars_all") or []
         v_any = item.get("vars_any") or []
-        check_fn: Optional[Callable[[dict], bool]] = item.get("check_fn")
-        info_fn: Optional[Callable[[dict], str]] = item.get("info_fn")
+        check_fn = item.get("check_fn")
+        info_fn = item.get("info_fn")
 
         ok_all = all(_has_value(ns, k) for k in v_all)
         ok_any = True if not v_any else any(_has_value(ns, k) for k in v_any)
@@ -320,7 +433,6 @@ def check_pipeline(
 
         found_vars = [k for k in (v_all + v_any) if _has_value(ns, k)]
         detail_str = info_fn(ns) if callable(info_fn) else (", ".join(found_vars) if found_vars else "—")
-
         missing_vars = [k for k in v_all if not _has_value(ns, k)]
         if not ok_any and v_any:
             missing_vars.append(" hoặc ".join(v_any))
@@ -338,28 +450,21 @@ def check_pipeline(
             status = "⚠️ OPTIONAL"
 
         rows.append({
-            "Stage": item["stage"],
-            "Tên bước": item["name"],
+            "Stage": item["stage"], "Tên bước": item["name"],
             "Bắt buộc": "Có" if is_req else "Tùy chọn",
-            "Trạng thái": status,
-            "Chi tiết": detail_str,
+            "Trạng thái": status, "Chi tiết": detail_str,
             "Gợi ý": "Đủ" if passed else (f"Thiếu: {', '.join(missing_vars)} — {item.get('hint', '')}"),
         })
 
     df = pd.DataFrame(rows)
-
-    # Tự động ghi/cập nhật trạng thái vào CSV tổng và thêm dòng xác nhận
     if write_master_csv:
         try:
             csv_path = upsert_master_csv(ns, df)
             csv_ok = os.path.isfile(csv_path) and os.path.getsize(csv_path) > 0
             csv_row = {
-                "Stage": "Check Master CSV",
-                "Tên bước": "Ghi trạng thái vào CSV tổng",
-                "Bắt buộc": "Có",
-                "Trạng thái": "✅ PASS" if csv_ok else "❌ MISSING",
-                "Chi tiết": csv_path,
-                "Gợi ý": "Đủ" if csv_ok else "Không ghi được file CSV tổng.",
+                "Stage": "Check Master CSV", "Tên bước": "Ghi trạng thái vào CSV tổng",
+                "Bắt buộc": "Có", "Trạng thái": "✅ PASS" if csv_ok else "❌ MISSING",
+                "Chi tiết": csv_path, "Gợi ý": "Đủ" if csv_ok else "Không ghi được file CSV tổng.",
             }
             if csv_ok:
                 pass_cnt += 1
@@ -367,23 +472,16 @@ def check_pipeline(
                 miss_req += 1
         except Exception as exc:
             csv_row = {
-                "Stage": "Check Master CSV",
-                "Tên bước": "Ghi trạng thái vào CSV tổng",
-                "Bắt buộc": "Có",
-                "Trạng thái": "❌ MISSING",
-                "Chi tiết": f"Lỗi: {exc}",
-                "Gợi ý": "Kiểm tra quyền ghi Google Drive hoặc biến MASTER_CSV_PATH.",
+                "Stage": "Check Master CSV", "Tên bước": "Ghi trạng thái vào CSV tổng",
+                "Bắt buộc": "Có", "Trạng thái": "❌ MISSING",
+                "Chi tiết": f"Lỗi: {exc}", "Gợi ý": "Kiểm tra quyền ghi Google Drive hoặc MASTER_CSV_PATH.",
             }
             miss_req += 1
         df = pd.concat([df, pd.DataFrame([csv_row])], ignore_index=True)
 
-    ea_name = ns.get("EA_NAME", ns.get("PROJECT_NAME", "Unknown_EA"))
+    ea_name = str(ns.get("EA_NAME") or ns.get("PROJECT_NAME") or "Unknown_EA")
     total = len(df)
-    verdict = (
-        f"✅ ĐẠT CHUẨN ({pass_cnt}/{total} mục)"
-        if miss_req == 0
-        else f"❌ CHƯA ĐỦ ({pass_cnt}/{total} pass, thiếu {miss_req} mục bắt buộc)"
-    )
+    verdict = f"✅ ĐẠT CHUẨN ({pass_cnt}/{total} mục)" if miss_req == 0 else f"❌ CHƯA ĐỦ ({pass_cnt}/{total} pass, thiếu {miss_req} mục bắt buộc)"
 
     if render_ui:
         try:
@@ -399,5 +497,8 @@ def check_pipeline(
         except Exception:
             print(f"=== PIPELINE VALIDATOR [{ea_name}]: {verdict} ===")
             print(df.to_string(index=False))
+
+    if show_experiments:
+        plot_experiments_compare(ea_name=ea_name, tf=ns.get("TARGET_TF"))
 
     return df
