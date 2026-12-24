@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 import pandas as pd
 
@@ -13,6 +14,21 @@ try:
 except ImportError:
     def HTML(x): return x
     def display(x): print(x)
+
+DEFAULT_MASTER_CSV_DRIVE = "/content/drive/MyDrive/EA_Reports/EA_Quant_Pipeline_Master.csv"
+DEFAULT_MASTER_CSV_LOCAL = "/content/EA_Quant_Pipeline_Master.csv"
+
+
+def _get_master_csv_path(ns: dict) -> str:
+    if ns.get("MASTER_CSV_PATH"):
+        return str(ns["MASTER_CSV_PATH"])
+    try:
+        from .colab_io import is_drive_mounted
+        if is_drive_mounted("/content/drive"):
+            return DEFAULT_MASTER_CSV_DRIVE
+    except Exception:
+        pass
+    return DEFAULT_MASTER_CSV_LOCAL if os.path.exists("/content") else "EA_Quant_Pipeline_Master.csv"
 
 
 def _check_drive_write(ns: dict) -> bool:
@@ -44,15 +60,55 @@ def _count_project_files(ns: dict) -> str:
     ]:
         d = os.path.join(pdir, sub)
         if os.path.isdir(d):
-            n = sum(1 for fn in os.listdir(d) if fn.lower().endswith(exts))
-            counts[sub] = n
+            counts[sub] = sum(1 for fn in os.listdir(d) if fn.lower().endswith(exts))
         else:
             counts[sub] = 0
     return ", ".join(f"{k}:{v}" for k, v in counts.items())
 
 
+def _find_html_pdf(ns: dict):
+    """Tìm file HTML và PDF thực tế từ biến res_s6 / html_path / pdf_path hoặc trong reports/."""
+    html_files, pdf_files = [], []
+    res_s6 = ns.get("res_s6")
+    if isinstance(res_s6, dict):
+        hp, pp = res_s6.get("html_path"), res_s6.get("pdf_path")
+        if hp and os.path.isfile(hp):
+            html_files.append(hp)
+        if pp and os.path.isfile(pp):
+            pdf_files.append(pp)
+
+    for k, target in [("html_path", html_files), ("pdf_path", pdf_files)]:
+        p = ns.get(k)
+        if p and os.path.isfile(p) and p not in target:
+            target.append(p)
+
+    pdir = ns.get("PROJECT_DIR")
+    if pdir and os.path.isdir(pdir):
+        rdir = os.path.join(pdir, "reports")
+        if os.path.isdir(rdir):
+            for fn in os.listdir(rdir):
+                fp = os.path.join(rdir, fn)
+                if os.path.isfile(fp):
+                    low = fn.lower()
+                    if low.endswith(".html") and fp not in html_files:
+                        html_files.append(fp)
+                    elif low.endswith(".pdf") and fp not in pdf_files:
+                        pdf_files.append(fp)
+    return html_files, pdf_files
+
+
+def _check_html_pdf_ready(ns: dict) -> bool:
+    h, p = _find_html_pdf(ns)
+    return len(h) > 0 and len(p) > 0
+
+
+def _html_pdf_info(ns: dict) -> str:
+    h, p = _find_html_pdf(ns)
+    return f"HTML: {len(h)} file | PDF: {len(p)} file"
+
+
 def _check_registry_db(ns: dict) -> bool:
-    """Kiểm tra SQLite EA_Quant_Registry.db có bảng backtest_runs và ghi được."""
+    """Kiểm tra SQLite EA_Quant_Registry.db có bảng backtest_runs và bản ghi EA hiện tại."""
     try:
         from .colab_io import get_registry_db
         db_path = ns.get("REGISTRY_DB") or get_registry_db()
@@ -98,6 +154,45 @@ def _registry_info(ns: dict) -> str:
         return f"DB OK | Tổng: {total} runs | {ea}: {ea_cnt} runs"
     except Exception as exc:
         return f"Lỗi đọc DB: {exc}"
+
+
+def upsert_master_csv(ns: dict, status_df: pd.DataFrame) -> str:
+    """Ghi (upsert) trạng thái pipeline của EA hiện tại vào file CSV tổng trên Google Drive."""
+    csv_path = _get_master_csv_path(ns)
+    os.makedirs(os.path.dirname(csv_path) or ".", exist_ok=True)
+
+    ea_name = str(ns.get("EA_NAME") or ns.get("PROJECT_NAME") or "Unknown_EA")
+    res_s6 = ns.get("res_s6") if isinstance(ns.get("res_s6"), dict) else {}
+    metrics = res_s6.get("metrics") or {}
+    pass_cnt = int((status_df["Trạng thái"] == "✅ PASS").sum())
+    miss_req = int((status_df["Trạng thái"] == "❌ MISSING").sum())
+    total_cnt = len(status_df)
+    missing_list = status_df.loc[status_df["Trạng thái"] == "❌ MISSING", "Stage"].tolist()
+
+    row = {
+        "EA_Name": ea_name,
+        "Symbol": str(ns.get("SYMBOL", "")),
+        "TF": str(ns.get("TARGET_TF", "")),
+        "Passed": f"{pass_cnt}/{total_cnt}",
+        "Missing_Required": ", ".join(missing_list) if missing_list else "NONE",
+        "Verdict": "PASS" if miss_req == 0 else "INCOMPLETE",
+        "Net_Profit": metrics.get("Net_Profit", ""),
+        "Max_DD": metrics.get("Max_DD", ""),
+        "RF": metrics.get("RF", ""),
+        "PF": metrics.get("PF", ""),
+        "Trades": metrics.get("Trades", ""),
+        "Updated_UTC": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+    new_df = pd.DataFrame([row])
+    if os.path.exists(csv_path):
+        old_df = pd.read_csv(csv_path)
+        old_df = old_df[old_df["EA_Name"] != ea_name]
+        merged = pd.concat([old_df, new_df], ignore_index=True)
+    else:
+        merged = new_df
+    merged.to_csv(csv_path, index=False, encoding="utf-8-sig")
+    return csv_path
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +248,16 @@ PIPELINE_STAGES: List[Dict[str, Any]] = [
         "hint": "Chạy ea_core.stage6.run_stage6_release() để xuất báo cáo chuẩn.",
     },
     {
+        "stage": "Check HTML/PDF",
+        "name": "Kiểm tra đủ file HTML & PDF",
+        "required": True,
+        "vars_any": [],
+        "vars_all": [],
+        "check_fn": _check_html_pdf_ready,
+        "info_fn": _html_pdf_info,
+        "hint": "Chạy Stage 6 để xuất đủ ít nhất 1 file .html và 1 file .pdf.",
+    },
+    {
         "stage": "Check Drive",
         "name": "Kiểm tra ghi file vào Drive",
         "required": True,
@@ -190,9 +295,10 @@ def check_pipeline(
     ns: dict,
     stages: Optional[List[Dict[str, Any]]] = None,
     custom_stages: Optional[List[Dict[str, Any]]] = None,
+    write_master_csv: bool = True,
     render_ui: bool = True,
 ) -> pd.DataFrame:
-    """Kiểm tra toàn bộ notebook theo quy trình chuẩn PIPELINE_STAGES."""
+    """Kiểm tra toàn bộ notebook theo quy trình chuẩn PIPELINE_STAGES & ghi CSV tổng."""
     spec = list(stages if stages is not None else PIPELINE_STAGES)
     if custom_stages:
         spec.extend(custom_stages)
@@ -241,8 +347,38 @@ def check_pipeline(
         })
 
     df = pd.DataFrame(rows)
+
+    # Tự động ghi/cập nhật trạng thái vào CSV tổng và thêm dòng xác nhận
+    if write_master_csv:
+        try:
+            csv_path = upsert_master_csv(ns, df)
+            csv_ok = os.path.isfile(csv_path) and os.path.getsize(csv_path) > 0
+            csv_row = {
+                "Stage": "Check Master CSV",
+                "Tên bước": "Ghi trạng thái vào CSV tổng",
+                "Bắt buộc": "Có",
+                "Trạng thái": "✅ PASS" if csv_ok else "❌ MISSING",
+                "Chi tiết": csv_path,
+                "Gợi ý": "Đủ" if csv_ok else "Không ghi được file CSV tổng.",
+            }
+            if csv_ok:
+                pass_cnt += 1
+            else:
+                miss_req += 1
+        except Exception as exc:
+            csv_row = {
+                "Stage": "Check Master CSV",
+                "Tên bước": "Ghi trạng thái vào CSV tổng",
+                "Bắt buộc": "Có",
+                "Trạng thái": "❌ MISSING",
+                "Chi tiết": f"Lỗi: {exc}",
+                "Gợi ý": "Kiểm tra quyền ghi Google Drive hoặc biến MASTER_CSV_PATH.",
+            }
+            miss_req += 1
+        df = pd.concat([df, pd.DataFrame([csv_row])], ignore_index=True)
+
     ea_name = ns.get("EA_NAME", ns.get("PROJECT_NAME", "Unknown_EA"))
-    total = len(spec)
+    total = len(df)
     verdict = (
         f"✅ ĐẠT CHUẨN ({pass_cnt}/{total} mục)"
         if miss_req == 0
