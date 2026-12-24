@@ -552,5 +552,83 @@ def init_stage1(
         "asks": asks,
     }
 
-from .zscore_lab import calc_mt5_zscore, run_zscore_lab
 
+
+from .zscore_lab import calc_mt5_zscore, run_zscore_lab
+DEFAULT_PROJECTS_ROOT = "/content/drive/MyDrive/Colab Notebooks/AutoEA"
+
+
+def init_project_dirs(
+    project_name: str,
+    drive_root: str = DEFAULT_PROJECTS_ROOT,
+    verbose: bool = True,
+):
+    """
+    Tự động kiểm tra & tạo cấu trúc thư mục theo tên project trên Google Drive.
+    Chưa có thì tạo mới, có rồi thì dùng lại.
+    Nếu chưa mount Drive sẽ fallback tạm về /content/<project_name>.
+    """
+    safe_name = str(project_name).strip().replace(" ", "_")
+    if is_drive_mounted("/content/drive"):
+        base_root = drive_root
+    else:
+        base_root = "/content/EA_Quant_Projects" if os.path.exists("/content") else "EA_Quant_Projects"
+        if verbose:
+            print(f"[Project Dirs] Drive chưa mount -> lưu tạm tại {base_root}", flush=True)
+
+    project_dir = os.path.join(base_root, safe_name)
+    config_dir  = os.path.join(project_dir, "configs")
+    log_dir     = os.path.join(project_dir, "logs")
+    report_dir  = os.path.join(project_dir, "reports")
+    set_dir     = os.path.join(project_dir, "sets")
+
+    is_new = not os.path.exists(project_dir)
+    for d in (project_dir, config_dir, log_dir, report_dir, set_dir):
+        os.makedirs(d, exist_ok=True)
+
+    if verbose:
+        status = "ĐÃ TẠO MỚI" if is_new else "ĐÃ TỒN TẠI (dùng lại)"
+        print(f"[Project Dirs] {safe_name}: {status} -> {project_dir}", flush=True)
+
+    return {
+        "PROJECT_NAME": safe_name,
+        "PROJECT_DIR": project_dir,
+        "CONFIG_DIR": config_dir,
+        "LOG_DIR": log_dir,
+        "REPORT_DIR": report_dir,
+        "SET_DIR": set_dir,
+    }
+
+
+def init_stage1(
+    ea_name: str,
+    ea_version: str = "v1.00",
+    symbol: str = "XAUUSD",
+    target_tf: str = "M5",
+    date_from: str = "2024-01-01",
+    date_to: str = "2026-12-31",
+    force_reload: bool = False,
+    drive_root: str = DEFAULT_PROJECTS_ROOT,
+):
+    from . import CORE_VERSION
+    times_ms, bids, asks = bootstrap_stage1(
+        symbol=symbol,
+        start_date=date_from,
+        end_date=date_to,
+        force_reload=force_reload,
+        label=f"Stage 1 (GitHub ea_core v{CORE_VERSION})",
+    )
+    dirs = init_project_dirs(ea_name, drive_root=drive_root, verbose=True)
+    print(f"[Stage 1 Ready] {ea_name} {ea_version} | ea_core v{CORE_VERSION} | {symbol} | Target={target_tf} | {len(times_ms):,} ticks loaded.")
+    return {
+        "EA_NAME": ea_name,
+        "EA_VERSION": ea_version,
+        "SYMBOL": symbol,
+        "TARGET_TF": target_tf,
+        "times_ms": times_ms,
+        "bids": bids,
+        "asks": asks,
+        **dirs,
+    }
+
+from .zscore_lab import calc_mt5_zscore, run_zscore_lab
