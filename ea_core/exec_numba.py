@@ -215,11 +215,11 @@ def simulate_bar_signals(
                 pos_dir = 0
                 pos_be_done = False
 
-        # 2. Closed-bar evaluation inside active session & open market
-        if pending_bar_eval and mkt_open and (not fri_cut) and is_in_session(ts, session_start_min, session_end_min) and b >= min_warmup:
+        # 2. Closed-bar evaluation inside open market (SL bar-close runs even outside session)
+        if pending_bar_eval and mkt_open and (not fri_cut) and b >= min_warmup:
             pending_bar_eval = False
 
-            # 2a. Optional SL on Bar Close
+            # 2a. Optional SL on Bar Close (always active while market is open)
             if sl_on_bar_close and pos_dir != 0 and (not pos_be_done) and pos_sl > 0.0:
                 c_closed = bar_closes[b - 1]
                 sl_bar_hit = (pos_dir == 1 and c_closed <= pos_sl) or (pos_dir == -1 and c_closed >= pos_sl)
@@ -251,8 +251,8 @@ def simulate_bar_signals(
                     pos_dir = 0
                     pos_be_done = False
 
-            # 2b. Entry Signal from precomputed bar_sig / bar_sl_raw
-            if pos_dir == 0 and (not daily_paused):
+            # 2b. Entry Signal from precomputed bar_sig / bar_sl_raw (active session only)
+            if pos_dir == 0 and (not daily_paused) and is_in_session(ts, session_start_min, session_end_min):
                 sig = bar_sig[b - 1]
                 sl_raw = bar_sl_raw[b - 1]
                 if sig != 0 and (not np.isnan(sl_raw)):
