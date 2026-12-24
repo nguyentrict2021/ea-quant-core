@@ -811,3 +811,55 @@ def calc_pcr_proxy_pv(opens: np.ndarray, highs: np.ndarray, lows: np.ndarray, cl
             sd += dn_w[j]
         pcr[i] = sd / max(1e-6, su)
     return pcr
+
+# =====================================================================
+# 7. SQUEEZE & CANDLE WICK HELPERS (BB-KC Squeeze / Breakout)
+# =====================================================================
+
+@jit_optional(cache=False)
+def calc_squeeze_flag(bb_up, bb_lo, kc_up, kc_lo, lookback=5):
+    """
+    Trả về (is_squeeze, had_recent_squeeze):
+    - is_squeeze[i]: True nếu tại nến i, cả 2 biên BB nằm lọt trong Keltner.
+    - had_recent_squeeze[i]: True nếu trong 1..lookback nến LIỀN TRƯỚC (i-lookback .. i-1) có nén.
+    """
+    n = len(bb_up)
+    is_sq = np.zeros(n, np.bool_)
+    had_sq = np.zeros(n, np.bool_)
+    for i in range(n):
+        if (
+            not np.isnan(bb_up[i])
+            and not np.isnan(bb_lo[i])
+            and not np.isnan(kc_up[i])
+            and not np.isnan(kc_lo[i])
+        ):
+            is_sq[i] = (bb_up[i] < kc_up[i]) and (bb_lo[i] > kc_lo[i])
+    for i in range(1, n):
+        start = i - lookback
+        if start < 0:
+            start = 0
+        for j in range(start, i):
+            if is_sq[j]:
+                had_sq[i] = True
+                break
+    return is_sq, had_sq
+
+
+@jit_optional(cache=False)
+def calc_wick_ratio(opens, highs, lows, closes):
+    """
+    Trả về (upper_wick_ratio, lower_wick_ratio) = độ dài râu / thân nến.
+    Dùng để lọc bẫy thanh khoản (ví dụ: bỏ qua nếu râu > 0.50 * thân nến).
+    """
+    n = len(closes)
+    up_r = np.zeros(n, np.float64)
+    lo_r = np.zeros(n, np.float64)
+    for i in range(n):
+        body = abs(closes[i] - opens[i])
+        if body < 1e-9:
+            body = 1e-9
+        hi_body = closes[i] if closes[i] > opens[i] else opens[i]
+        lo_body = closes[i] if closes[i] < opens[i] else opens[i]
+        up_r[i] = (highs[i] - hi_body) / body
+        lo_r[i] = (lo_body - lows[i]) / body
+    return up_r, lo_r
