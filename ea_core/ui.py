@@ -341,3 +341,53 @@ def get_colab_notebook_name(default: str = "EA_Project.ipynb") -> str:
         return str(globals()["PROJECT_NOTEBOOK"])
 
     return default
+
+import re
+from IPython import get_ipython
+from IPython.display import display, HTML
+
+_CHANGELOG_GUARD_REGISTERED = False
+
+def enable_changelog_guard(
+    stage_pattern: str = r"^\s*#@title\s+Stage\s+\d+",
+    required_call: str = "append_stage_changelog",
+    strict: bool = False,
+):
+    """
+    Tự động kiểm tra mỗi khi chạy xong 1 cell trên Colab:
+    - Chỉ kiểm tra các cell có #@title Stage ...
+    - Bỏ qua các cell không khớp (vd: cell tiện ích, cài đặt, plot phụ).
+    - Nếu thiếu `append_stage_changelog` -> in cảnh báo màu vàng (hoặc raise RuntimeError nếu strict=True).
+    """
+    global _CHANGELOG_GUARD_REGISTERED
+    ip = get_ipython()
+    if ip is None or _CHANGELOG_GUARD_REGISTERED:
+        return
+
+    stage_re = re.compile(stage_pattern, re.IGNORECASE | re.MULTILINE)
+
+    def _check_cell(result):
+        code = (getattr(result.info, "raw_cell", "") or "")
+        # Bỏ qua nếu cell bị lỗi sẵn khi đang chạy
+        if result.error_in_exec is not None or result.error_before_exec is not None:
+            return
+        # Chỉ kiểm tra cell là Stage chính
+        if not stage_re.search(code):
+            return
+        if required_call not in code:
+            msg = (
+                f"⚠️ [CHANGELOG GUARD] Cell Stage này chưa gọi `{required_call}(...)` — "
+                f"kết quả chạy chưa được ghi vào changelog HTML!"
+            )
+            if strict:
+                raise RuntimeError(msg)
+            display(HTML(
+                f'<div style="margin-top:8px;padding:8px 12px;border-radius:6px;'
+                f'background:#3b2e00;border-left:4px solid #ffd740;color:#ffd740;'
+                f'font-family:Segoe UI,Arial,sans-serif;font-size:12.5px;font-weight:600;">'
+                f'{msg}</div>'
+            ))
+
+    ip.events.register("post_run_cell", _check_cell)
+    _CHANGELOG_GUARD_REGISTERED = True
+    print("✅ Changelog Guard đã bật (sẽ tự nhắc nếu cell Stage nào thiếu append_stage_changelog).")
