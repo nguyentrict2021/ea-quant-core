@@ -26,3 +26,8 @@ Thư viện chỉ báo định lượng **Single Source of Truth** dùng chung c
   ```bash
   node tests/test_ts_py_parity.mjs
   ```
+  3 Lớp validator
+  1. UI.py: Validator về giao diện
+  2. ai_lab.py: Validator về Meta-Labeling & ONNX
+  3. validator.py: Cơ quan Kiểm soát & Tracking duy nhất
+  
