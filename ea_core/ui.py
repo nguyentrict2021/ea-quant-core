@@ -324,3 +324,20 @@ def append_stage_changelog(
     if show_saved_msg:
         print(f"✅ Updated Changelog:\n  - {html_path}")
     return html_path
+
+def get_colab_notebook_name(default: str = "EA_Project.ipynb") -> str:
+    # Cách 1: Lấy trực tiếp tên file từ Colab frontend metadata
+    try:
+        from google.colab import _message
+        meta = _message.blocking_request("get_ipynb", request="", timeout_sec=5)
+        name = meta.get("ipynb", {}).get("metadata", {}).get("colab", {}).get("name")
+        if name:
+            return name
+    except Exception:
+        pass
+
+    # Cách 2: Fallback qua globals (nếu bạn có khai báo ở Stage 1)
+    if globals().get("PROJECT_NOTEBOOK"):
+        return str(globals()["PROJECT_NOTEBOOK"])
+
+    return default
