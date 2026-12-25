@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import datetime
-import json
 import os
 import subprocess
 import sys
@@ -18,6 +16,7 @@ except ImportError:
     def display(x): print(x)
 
 from . import ui as eui
+from . import validator as val
 
 
 # ==============================================================================
@@ -215,136 +214,7 @@ def _run_wfo(
 
 
 # ==============================================================================
-# 4. QUẢN LÝ BASE & LỊCH SỬ CHUYỂN BASE (AUTO-PROMOTE)
-# ==============================================================================
-def _base_hist_path(project_notebook: str, drive_root: str) -> str:
-    proj_name = os.path.splitext(os.path.basename(project_notebook))[0]
-    proj_dir = os.path.join(drive_root, proj_name)
-    os.makedirs(proj_dir, exist_ok=True)
-    return os.path.join(proj_dir, f"{proj_name}_base_history.json")
-
-
-def update_base_history(
-    project_notebook: str,
-    candidate_row: dict,
-    stage_label: str,
-    baseline_fallback: Optional[dict] = None,
-    min_trades_promote: int = 100,
-    drive_root: str = "/content/drive/MyDrive/EA_Reports",
-    force_reset: bool = False,
-) -> Tuple[dict, bool, str]:
-    """
-    Quản lý Base hiện tại & tự động Promote khi ứng viên mới vượt đồng thời:
-      Net_Profit ↑, RF ↑, Max_DD ↓ và Trades >= min_trades_promote.
-    """
-    now_s = datetime.datetime.now().strftime("%H:%M %d/%m/%Y")
-    has_drive = os.path.exists("/content/drive/MyDrive")
-    state_path = _base_hist_path(project_notebook, drive_root) if has_drive else None
-
-    state = None
-    if has_drive and (not force_reset) and state_path and os.path.exists(state_path):
-        try:
-            with open(state_path, "r", encoding="utf-8") as f:
-                state = json.load(f)
-        except Exception:
-            state = None
-
-    if not state or not state.get("current"):
-        seed = baseline_fallback or candidate_row
-        state = {
-            "current": {k: (float(v) if isinstance(v, (int, float, np.number)) else v) for k, v in seed.items()},
-            "history": [{
-                "time": now_s,
-                "stage": f"{stage_label} (Seed)",
-                "from_plan": "NONE",
-                "to_plan": str(seed["Plan"]),
-                "net": float(seed["Net_Profit"]),
-                "dd": float(seed["Max_DD"]),
-                "rf": float(seed["RF"]),
-                "trades": int(seed["Trades"]),
-                "reason": "Khởi tạo Base đầu tiên cho project.",
-            }],
-        }
-        if has_drive and state_path:
-            with open(state_path, "w", encoding="utf-8") as f:
-                json.dump(state, f, ensure_ascii=False, indent=2)
-
-    cur = state["current"]
-    net_ok = float(candidate_row["Net_Profit"]) > float(cur["Net_Profit"])
-    rf_ok  = float(candidate_row["RF"]) > float(cur["RF"])
-    dd_ok  = float(candidate_row["Max_DD"]) < float(cur["Max_DD"])
-    tr_ok  = int(candidate_row["Trades"]) >= int(min_trades_promote)
-
-    if net_ok and rf_ok and dd_ok and tr_ok:
-        d_net = float(candidate_row["Net_Profit"]) - float(cur["Net_Profit"])
-        d_dd  = float(candidate_row["Max_DD"]) - float(cur["Max_DD"])
-        d_rf  = float(candidate_row["RF"]) - float(cur["RF"])
-        reason = (
-            f"Vượt cả 3 tiêu chí: Net +{d_net:.2f}, Max_DD {d_dd:.2f}, "
-            f"RF +{d_rf:.3f} (Trades={int(candidate_row['Trades'])})"
-        )
-        state["history"].insert(0, {
-            "time": now_s,
-            "stage": stage_label,
-            "from_plan": str(cur["Plan"]),
-            "to_plan": str(candidate_row["Plan"]),
-            "net": float(candidate_row["Net_Profit"]),
-            "dd": float(candidate_row["Max_DD"]),
-            "rf": float(candidate_row["RF"]),
-            "trades": int(candidate_row["Trades"]),
-            "reason": reason,
-        })
-        state["current"] = {
-            k: (float(v) if isinstance(v, (int, float, np.number)) else v)
-            for k, v in candidate_row.items()
-        }
-        if has_drive and state_path:
-            with open(state_path, "w", encoding="utf-8") as f:
-                json.dump(state, f, ensure_ascii=False, indent=2)
-        return state, True, reason
-
-    return state, False, ""
-
-
-def render_base_history_html(base_state: dict, min_trades_promote: int = 100) -> str:
-    """Render bảng lịch sử chuyển Base chuẩn dark-mode."""
-    rows_h = []
-    for h in base_state.get("history", []):
-        rows_h.append(
-            f"<tr>"
-            f"<td style='text-align:left;white-space:nowrap;color:#8b949e;'>{h['time']}</td>"
-            f"<td style='text-align:left;white-space:nowrap;'>{h['stage']}</td>"
-            f"<td style='text-align:left;white-space:nowrap;color:#f85149;'>{h['from_plan']}</td>"
-            f"<td style='text-align:left;white-space:nowrap;color:#3fb950;font-weight:700;'>→ {h['to_plan']}</td>"
-            f"<td style='text-align:right;white-space:nowrap;'>{h['net']:.2f}</td>"
-            f"<td style='text-align:right;white-space:nowrap;'>{h['dd']:.2f}</td>"
-            f"<td style='text-align:right;white-space:nowrap;'>{h['rf']:.3f}</td>"
-            f"<td style='text-align:right;white-space:nowrap;'>{h['trades']}</td>"
-            f"<td style='text-align:left;color:#ffd740;'>{h['reason']}</td>"
-            f"</tr>"
-        )
-    return f"""
-<div style="margin-top:10px;background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:10px 12px;">
-  <div style="font-size:12.5px;font-weight:700;color:#ffd740;margin-bottom:6px;">
-    🏆 LỊCH SỬ CHUYỂN BASE (Auto-Promote khi: Net ↑, RF ↑, Max_DD ↓ & Trades ≥ {min_trades_promote})
-  </div>
-  <div style="overflow-x:auto;">
-    <table class="ea-ui-tbl" style="font-size:12px;">
-      <thead>
-        <tr>
-          <th>Thời gian</th><th>Stage</th><th>Base cũ</th><th>Base mới</th>
-          <th>Net</th><th>Max_DD</th><th>RF</th><th>Trades</th><th>Lý do chuyển mẫu</th>
-        </tr>
-      </thead>
-      <tbody>{"".join(rows_h)}</tbody>
-    </table>
-  </div>
-</div>
-"""
-
-
-# ==============================================================================
-# 5. EXPORT MODEL -> ONNX & VERIFY PARITY
+# 4. EXPORT MODEL -> ONNX & VERIFY PARITY
 # ==============================================================================
 def export_model_to_onnx(
     model_obj,
@@ -395,7 +265,7 @@ def export_model_to_onnx(
 
 
 # ==============================================================================
-# 6. HÀM CHÍNH 1-CALL DÙNG CHUNG CHO MỌI PROJECT
+# 5. HÀM CHÍNH 1-CALL DÙNG CHUNG CHO MỌI PROJECT
 # ==============================================================================
 def run_meta_labeling_benchmark(
     trades_df: pd.DataFrame,
@@ -420,8 +290,8 @@ def run_meta_labeling_benchmark(
     Chạy trọn gói benchmark Meta-Labeling chuẩn hóa cho mọi project EA:
     1. Trích xuất features (không look-ahead) từ trades_df + bar_data.
     2. Chạy mặc định đủ 3 mô hình (LGBM, XGB, LOGREG) trên cùng khung WFO.
-    3. So sánh A/B với Baseline NoAI (Baseline luôn khóa ở hàng 1, sắp xếp RF ↓).
-    4. Auto-Promote Base & ghi lịch sử chuyển mẫu nếu Net↑, RF↑, Max_DD↓.
+    3. So sánh A/B với Baseline NoAI qua ea_core.ui.
+    4. Gọi ea_core.validator để Auto-Promote Base & ghi lịch sử chuyển mẫu.
     5. Export mô hình thắng cuộc sang .onnx & ghi nối tiếp vào Changelog HTML.
     """
     _ensure_ml_packages()
@@ -432,7 +302,6 @@ def run_meta_labeling_benchmark(
     proj_name = os.path.splitext(os.path.basename(project_notebook))[0]
     title = stage_title or f"Stage {stage_num} [{proj_name}]: Meta-Labeling Benchmark ({'/'.join(models)}) — WFO {wfo_is_months}M/{wfo_oos_months}M"
 
-    # Hỗ trợ linh hoạt tên key trong bar_data
     def _pick(*keys):
         for k in keys:
             if k in bar_data:
@@ -507,8 +376,8 @@ def run_meta_labeling_benchmark(
     best_row = ab_df.iloc[1].to_dict() if len(ab_df) > 1 else ab_df.iloc[0].to_dict()
     best_plan = str(best_row["Plan"])
 
-    # Auto-Promote Base & lịch sử chuyển mẫu
-    base_state, promoted, promo_reason = update_base_history(
+    # Auto-Promote Base & lịch sử chuyển mẫu (ủy quyền hoàn toàn cho ea_core.validator)
+    base_state, promoted, promo_reason = val.update_base_history(
         project_notebook=project_notebook,
         candidate_row=best_row,
         stage_label=title,
@@ -544,7 +413,7 @@ def run_meta_labeling_benchmark(
         subtitle=subtitle_html,
         show_html=show_html,
     )
-    hist_html = render_base_history_html(base_state, min_trades_promote=min_trades_promote)
+    hist_html = val.render_base_history_html(base_state, min_trades_promote=min_trades_promote)
     if show_html:
         display(HTML(hist_html))
 
