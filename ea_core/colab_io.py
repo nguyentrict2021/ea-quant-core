@@ -1,4 +1,4 @@
-"""Colab-only I/O: 3-tier MT5T .bin.gz tick loader, R2 sync, Block MC, SQLite Registry & bootstrap_stage1."""
+"""Colab-only I/O: 3-tier MT5T .bin.gz tick loader, R2 sync, Block MC, SQLite Registry, GitHub Update Check & bootstrap_stage1."""
 import os
 import sys
 import gzip
@@ -8,6 +8,7 @@ import shutil
 import struct
 import hashlib
 import sqlite3
+import urllib.request
 from pathlib import Path
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -51,6 +52,50 @@ def ensure_drive_mounted(mount_point="/content/drive", verbose=True):
         return False
 
     return is_drive_mounted(mount_point)
+
+
+def check_github_core_update(
+    repo: str = "nguyentrict2021/ea-quant-core",
+    cache_file: str = None,
+    per_page: int = 3,
+):
+    """Tự động kiểm tra và in commit mới nhất từ GitHub để xác nhận Stage 1 đã nhận bản cập nhật mới."""
+    if cache_file is None:
+        if is_drive_mounted("/content/drive"):
+            cache_file = "/content/drive/MyDrive/EA_Reports/.last_core_sha.txt"
+        else:
+            cache_file = "/content/.last_core_sha.txt" if os.path.exists("/content") else ".last_core_sha.txt"
+
+    url = f"https://api.github.com/repos/{repo}/commits?per_page={per_page}"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "ea-quant-core-colab"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            commits = json.loads(resp.read().decode("utf-8"))
+        if not commits:
+            return None
+
+        latest = commits[0]
+        sha7 = latest["sha"][:7]
+        date_s = latest["commit"]["author"]["date"][:16].replace("T", " ")
+        title = latest["commit"]["message"].splitlines()[0].strip()
+
+        prev_sha = ""
+        if os.path.isfile(cache_file):
+            with open(cache_file, "r", encoding="utf-8") as f:
+                prev_sha = f.read().strip()
+
+        os.makedirs(os.path.dirname(cache_file) or ".", exist_ok=True)
+        with open(cache_file, "w", encoding="utf-8") as f:
+            f.write(sha7)
+
+        if prev_sha and prev_sha != sha7:
+            print(f"[GitHub Core] ✨ CẬP NHẬT MỚI ({prev_sha} -> {sha7}) | {date_s} UTC | {title}", flush=True)
+        else:
+            print(f"[GitHub Core] ✅ Đang ở bản mới nhất ({sha7}) | {date_s} UTC | {title}", flush=True)
+        return {"sha": sha7, "date": date_s, "title": title, "updated": bool(prev_sha and prev_sha != sha7)}
+    except Exception as exc:
+        print(f"[GitHub Core] ⚠️ Không kiểm tra được commit mới: {exc}", flush=True)
+        return None
 
 
 def get_registry_db():
@@ -222,8 +267,8 @@ def _decode_32(raw, layout):
     if layout == "AoS_Offset_i4":
         return (
             base_ms + mat[:, 0].astype(np.int64),
-            (base_b + mat[:, 1].astype(np.int64)).astype(np.float64) / scale,
-            (base_a + mat[:, 2].astype(np.int64)).astype(np.float64) / scale,
+            (base_b + mat[:, 1].astype(np.float64) / scale),
+            (base_a + mat[:, 2].astype(np.float64) / scale),
         )
     if layout == "AoS_DeltaT_OffBA":
         return (
@@ -504,10 +549,13 @@ def query_registry(ea_name=None, top_n=20, db_path=REGISTRY_DB):
         return pd.read_sql_query(q, con, params=args)
 
 
-def bootstrap_stage1(symbol="XAUUSD", start_date="2024-01-01", end_date="2026-12-31", force_reload=False, label="Stage 1 (GitHub)"):
-    """All-in-one Stage 1 initializer: mounts Drive safely, creates legacy bridge, loads ticks & initializes Registry."""
+def bootstrap_stage1(symbol="XAUUSD", start_date="2024-01-01", end_date="2026-12-31", force_reload=False, label="Stage 1 (GitHub)", check_github_updates=True):
+    """All-in-one Stage 1 initializer: mounts Drive safely, checks GitHub commit log, creates legacy bridge, loads ticks & initializes Registry."""
     global REGISTRY_DB
     ensure_drive_mounted("/content/drive")
+
+    if check_github_updates:
+        check_github_core_update()
 
     if os.path.exists("/content"):
         with open("/content/_ea_data_core.py", "w", encoding="utf-8") as f:
@@ -523,38 +571,8 @@ def bootstrap_stage1(symbol="XAUUSD", start_date="2024-01-01", end_date="2026-12
     db_path = init_registry(REGISTRY_DB)
     print(f"[Registry] Ready at: {db_path}", flush=True)
     return times_ms, bids, asks
-# Thêm vào ea_core/colab_io.py
-def init_stage1(
-    ea_name: str,
-    ea_version: str = "v1.00",
-    symbol: str = "XAUUSD",
-    target_tf: str = "M5",
-    date_from: str = "2024-01-01",
-    date_to: str = "2026-12-31",
-    force_reload: bool = False,
-):
-    from . import CORE_VERSION
-    times_ms, bids, asks = bootstrap_stage1(
-        symbol=symbol,
-        start_date=date_from,
-        end_date=date_to,
-        force_reload=force_reload,
-        label=f"Stage 1 (GitHub ea_core v{CORE_VERSION})",
-    )
-    print(f"[Stage 1 Ready] {ea_name} {ea_version} | ea_core v{CORE_VERSION} | {symbol} | Target={target_tf} | {len(times_ms):,} ticks loaded.")
-    return {
-        "EA_NAME": ea_name,
-        "EA_VERSION": ea_version,
-        "SYMBOL": symbol,
-        "TARGET_TF": target_tf,
-        "times_ms": times_ms,
-        "bids": bids,
-        "asks": asks,
-    }
 
 
-
-from .zscore_lab import calc_mt5_zscore, run_zscore_lab
 DEFAULT_PROJECTS_ROOT = "/content/drive/MyDrive/Colab Notebooks/AutoEA"
 
 
@@ -609,6 +627,7 @@ def init_stage1(
     date_to: str = "2026-12-31",
     force_reload: bool = False,
     drive_root: str = DEFAULT_PROJECTS_ROOT,
+    check_github_updates: bool = True,
 ):
     from . import CORE_VERSION
     times_ms, bids, asks = bootstrap_stage1(
@@ -617,6 +636,7 @@ def init_stage1(
         end_date=date_to,
         force_reload=force_reload,
         label=f"Stage 1 (GitHub ea_core v{CORE_VERSION})",
+        check_github_updates=check_github_updates,
     )
     dirs = init_project_dirs(ea_name, drive_root=drive_root, verbose=True)
     print(f"[Stage 1 Ready] {ea_name} {ea_version} | ea_core v{CORE_VERSION} | {symbol} | Target={target_tf} | {len(times_ms):,} ticks loaded.")
@@ -630,5 +650,6 @@ def init_stage1(
         "asks": asks,
         **dirs,
     }
+
 
 from .zscore_lab import calc_mt5_zscore, run_zscore_lab
