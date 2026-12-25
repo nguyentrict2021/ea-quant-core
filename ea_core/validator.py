@@ -105,6 +105,50 @@ def enable_changelog_guard(
 
 
 # ---------------------------------------------------------------------------
+# 1B. UNIFIED STAGE DATA GUARD (Kiểm soát phụ thuộc biến giữa các Stage)
+# ---------------------------------------------------------------------------
+def require_stage_data(
+    ns: dict,
+    *,
+    required_all: Optional[List[str]] = None,
+    required_any: Optional[List[str]] = None,
+    stage_name: str = "Stage hiện tại",
+    run_first: str = "Stage 1 → Stage 2 & 3",
+    allow_empty_df: bool = False,
+) -> None:
+    """
+    Kiểm tra tập trung các biến bắt buộc trong globals() trước khi chạy 1 Stage.
+    Nếu thiếu (hoặc DataFrame rỗng), raise RuntimeError với thông báo chuẩn thống nhất.
+    """
+    req_all = list(required_all or [])
+    req_any = list(required_any or [])
+
+    def _ok(k: str) -> bool:
+        if k not in ns or ns[k] is None:
+            return False
+        v = ns[k]
+        if (not allow_empty_df) and isinstance(v, (pd.DataFrame, pd.Series)):
+            return len(v) > 0
+        if isinstance(v, str):
+            return len(v.strip()) > 0
+        return True
+
+    missing_parts: List[str] = []
+    missing_all = [k for k in req_all if not _ok(k)]
+    if missing_all:
+        missing_parts.append(", ".join(missing_all))
+
+    if req_any and not any(_ok(k) for k in req_any):
+        missing_parts.append(" hoặc ".join(req_any))
+
+    if missing_parts:
+        raise RuntimeError(
+            f"[{stage_name}] Không tìm thấy dữ liệu bắt buộc: {' | '.join(missing_parts)}. "
+            f"Hãy chạy lại {run_first} trước!"
+        )
+
+
+# ---------------------------------------------------------------------------
 # 2. QUẢN LÝ BASE & LỊCH SỬ CHUYỂN BASE (AUTO-PROMOTE CHAMPION)
 # ---------------------------------------------------------------------------
 def _base_hist_path(project_notebook: str, drive_root: str) -> str:
