@@ -1,13 +1,14 @@
-"""Universal pipeline validator & Experiment Tracker for ea-quant-core projects.
+"""Universal pipeline validator, Changelog Guard & Experiment/Base Tracker for ea-quant-core.
 Khi thêm Stage mới hoặc quy tắc kiểm tra mới, chỉ cần cập nhật PIPELINE_STAGES ở đây.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
@@ -16,8 +17,10 @@ import numpy as np
 import pandas as pd
 
 try:
+    from IPython import get_ipython
     from IPython.display import HTML, display
 except ImportError:
+    def get_ipython(): return None
     def HTML(x): return x
     def display(x): print(x)
 
@@ -25,6 +28,8 @@ DEFAULT_MASTER_CSV_DRIVE = "/content/drive/MyDrive/EA_Reports/EA_Quant_Pipeline_
 DEFAULT_MASTER_CSV_LOCAL = "/content/EA_Quant_Pipeline_Master.csv"
 DEFAULT_EXPERIMENTS_CSV_DRIVE = "/content/drive/MyDrive/EA_Reports/EA_Quant_Experiments.csv"
 DEFAULT_EXPERIMENTS_CSV_LOCAL = "/content/EA_Quant_Experiments.csv"
+
+_CHANGELOG_GUARD_REGISTERED = False
 
 
 def _get_master_csv_path(ns: Optional[dict] = None) -> str:
@@ -52,7 +57,184 @@ def get_experiments_csv_path(custom_path: Optional[str] = None) -> str:
 
 
 # ---------------------------------------------------------------------------
-# EXPERIMENT TRACKER (Hybrid Schema: Cột cố định + Params_JSON mở)
+# 1. CHANGELOG & STAGE GUARD (IPython post_run_cell hook)
+# ---------------------------------------------------------------------------
+def enable_changelog_guard(
+    stage_pattern: str = r"^\s*#@title\s+Stage\s+\d+",
+    required_call: str = "append_stage_changelog",
+    strict: bool = False,
+) -> None:
+    """
+    Tự động kiểm tra sau mỗi cell trên Google Colab:
+    - Chỉ kiểm tra các cell có `#@title Stage <số>`.
+    - Cho phép bỏ qua bằng comment `# skip append_stage_changelog`.
+    - Nếu thiếu `append_stage_changelog` -> hiện cảnh báo vàng (hoặc raise lỗi nếu strict=True).
+    """
+    global _CHANGELOG_GUARD_REGISTERED
+    ip = get_ipython()
+    if ip is None or _CHANGELOG_GUARD_REGISTERED:
+        return
+
+    stage_re = re.compile(stage_pattern, re.IGNORECASE | re.MULTILINE)
+
+    def _check_cell(result):
+        code = (getattr(result.info, "raw_cell", "") or "")
+        if result.error_in_exec is not None or result.error_before_exec is not None:
+            return
+        if not stage_re.search(code):
+            return
+        if "# skip append_stage_changelog" in code:
+            return
+        if required_call not in code:
+            msg = (
+                f"⚠️ [VALIDATOR GUARD] Cell Stage này chưa gọi `{required_call}(...)` — "
+                f"kết quả chạy chưa được ghi vào changelog HTML!"
+            )
+            if strict:
+                raise RuntimeError(msg)
+            display(HTML(
+                f'<div style="margin-top:8px;padding:8px 12px;border-radius:6px;'
+                f'background:#3b2e00;border-left:4px solid #ffd740;color:#ffd740;'
+                f'font-family:Segoe UI,Arial,sans-serif;font-size:12.5px;font-weight:600;">'
+                f'{msg}</div>'
+            ))
+
+    ip.events.register("post_run_cell", _check_cell)
+    _CHANGELOG_GUARD_REGISTERED = True
+    print("✅ Validator Changelog Guard đã bật (sẽ tự nhắc nếu cell Stage nào thiếu append_stage_changelog).")
+
+
+# ---------------------------------------------------------------------------
+# 2. QUẢN LÝ BASE & LỊCH SỬ CHUYỂN BASE (AUTO-PROMOTE CHAMPION)
+# ---------------------------------------------------------------------------
+def _base_hist_path(project_notebook: str, drive_root: str) -> str:
+    proj_name = os.path.splitext(os.path.basename(project_notebook))[0]
+    proj_dir = os.path.join(drive_root, proj_name)
+    os.makedirs(proj_dir, exist_ok=True)
+    return os.path.join(proj_dir, f"{proj_name}_base_history.json")
+
+
+def update_base_history(
+    project_notebook: str,
+    candidate_row: dict,
+    stage_label: str,
+    baseline_fallback: Optional[dict] = None,
+    min_trades_promote: int = 100,
+    drive_root: str = "/content/drive/MyDrive/EA_Reports",
+    force_reset: bool = False,
+) -> Tuple[dict, bool, str]:
+    """
+    Quản lý Base hiện tại & tự động Promote khi ứng viên mới vượt đồng thời:
+      Net_Profit ↑, RF ↑, Max_DD ↓ và Trades >= min_trades_promote.
+    """
+    now_s = datetime.now(timezone.utc).strftime("%H:%M %d/%m/%Y")
+    has_drive = os.path.exists("/content/drive/MyDrive")
+    state_path = _base_hist_path(project_notebook, drive_root) if has_drive else None
+
+    state = None
+    if has_drive and (not force_reset) and state_path and os.path.exists(state_path):
+        try:
+            with open(state_path, "r", encoding="utf-8") as f:
+                state = json.load(f)
+        except Exception:
+            state = None
+
+    if not state or not state.get("current"):
+        seed = baseline_fallback or candidate_row
+        state = {
+            "current": {k: (float(v) if isinstance(v, (int, float, np.number)) else v) for k, v in seed.items()},
+            "history": [{
+                "time": now_s,
+                "stage": f"{stage_label} (Seed)",
+                "from_plan": "NONE",
+                "to_plan": str(seed["Plan"]),
+                "net": float(seed["Net_Profit"]),
+                "dd": float(seed["Max_DD"]),
+                "rf": float(seed["RF"]),
+                "trades": int(seed["Trades"]),
+                "reason": "Khởi tạo Base đầu tiên cho project.",
+            }],
+        }
+        if has_drive and state_path:
+            with open(state_path, "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False, indent=2)
+
+    cur = state["current"]
+    net_ok = float(candidate_row["Net_Profit"]) > float(cur["Net_Profit"])
+    rf_ok  = float(candidate_row["RF"]) > float(cur["RF"])
+    dd_ok  = float(candidate_row["Max_DD"]) < float(cur["Max_DD"])
+    tr_ok  = int(candidate_row["Trades"]) >= int(min_trades_promote)
+
+    if net_ok and rf_ok and dd_ok and tr_ok:
+        d_net = float(candidate_row["Net_Profit"]) - float(cur["Net_Profit"])
+        d_dd  = float(candidate_row["Max_DD"]) - float(cur["Max_DD"])
+        d_rf  = float(candidate_row["RF"]) - float(cur["RF"])
+        reason = (
+            f"Vượt cả 3 tiêu chí: Net +{d_net:.2f}, Max_DD {d_dd:.2f}, "
+            f"RF +{d_rf:.3f} (Trades={int(candidate_row['Trades'])})"
+        )
+        state["history"].insert(0, {
+            "time": now_s,
+            "stage": stage_label,
+            "from_plan": str(cur["Plan"]),
+            "to_plan": str(candidate_row["Plan"]),
+            "net": float(candidate_row["Net_Profit"]),
+            "dd": float(candidate_row["Max_DD"]),
+            "rf": float(candidate_row["RF"]),
+            "trades": int(candidate_row["Trades"]),
+            "reason": reason,
+        })
+        state["current"] = {
+            k: (float(v) if isinstance(v, (int, float, np.number)) else v)
+            for k, v in candidate_row.items()
+        }
+        if has_drive and state_path:
+            with open(state_path, "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False, indent=2)
+        return state, True, reason
+
+    return state, False, ""
+
+
+def render_base_history_html(base_state: dict, min_trades_promote: int = 100) -> str:
+    """Render bảng lịch sử chuyển Base chuẩn dark-mode."""
+    rows_h = []
+    for h in base_state.get("history", []):
+        rows_h.append(
+            f"<tr>"
+            f"<td style='text-align:left;white-space:nowrap;color:#8b949e;'>{h['time']}</td>"
+            f"<td style='text-align:left;white-space:nowrap;'>{h['stage']}</td>"
+            f"<td style='text-align:left;white-space:nowrap;color:#f85149;'>{h['from_plan']}</td>"
+            f"<td style='text-align:left;white-space:nowrap;color:#3fb950;font-weight:700;'>→ {h['to_plan']}</td>"
+            f"<td style='text-align:right;white-space:nowrap;'>{h['net']:.2f}</td>"
+            f"<td style='text-align:right;white-space:nowrap;'>{h['dd']:.2f}</td>"
+            f"<td style='text-align:right;white-space:nowrap;'>{h['rf']:.3f}</td>"
+            f"<td style='text-align:right;white-space:nowrap;'>{h['trades']}</td>"
+            f"<td style='text-align:left;color:#ffd740;'>{h['reason']}</td>"
+            f"</tr>"
+        )
+    return f"""
+<div style="margin-top:10px;background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:10px 12px;">
+  <div style="font-size:12.5px;font-weight:700;color:#ffd740;margin-bottom:6px;">
+    🏆 LỊCH SỬ CHUYỂN BASE (Auto-Promote khi: Net ↑, RF ↑, Max_DD ↓ & Trades ≥ {min_trades_promote})
+  </div>
+  <div style="overflow-x:auto;">
+    <table class="ea-ui-tbl" style="font-size:12px;">
+      <thead>
+        <tr>
+          <th>Thời gian</th><th>Stage</th><th>Base cũ</th><th>Base mới</th>
+          <th>Net</th><th>Max_DD</th><th>RF</th><th>Trades</th><th>Lý do chuyển mẫu</th>
+        </tr>
+      </thead>
+      <tbody>{"".join(rows_h)}</tbody>
+    </table>
+  </div>
+</div>
+"""
+
+
+# ---------------------------------------------------------------------------
+# 3. EXPERIMENT TRACKER (Hybrid Schema: Cột cố định + Params_JSON mở)
 # ---------------------------------------------------------------------------
 def log_experiment(
     ea_name: str,
@@ -101,7 +283,6 @@ def log_experiment(
             & (old_df["TF"].astype(str) == row["TF"])
             & (old_df["Exp_ID"].astype(str) == row["Exp_ID"])
         )
-        # Nếu đánh dấu is_base=True mới -> hạ cờ base cũ của cùng EA/TF
         if is_base:
             ea_tf_mask = (old_df["EA_Name"].astype(str) == row["EA_Name"]) & (old_df["TF"].astype(str) == row["TF"])
             old_df.loc[ea_tf_mask, "Is_Base"] = False
@@ -145,7 +326,6 @@ def plot_experiments_compare(
         print(f"ℹ️ [Experiments] Chưa có bản ghi nào cho [{ea_name}] trong {get_experiments_csv_path(csv_path)}")
         return df
 
-    # Xác định dòng Base (ưu tiên Is_Base=True, nếu không lấy dòng đầu tiên)
     base_rows = df[df["Is_Base"].astype(str).str.lower() == "true"]
     base = base_rows.iloc[0] if not base_rows.empty else df.iloc[0]
     base_rf = float(base["RF"])
@@ -163,7 +343,6 @@ def plot_experiments_compare(
     ax1.set_facecolor("#161b22")
     ax2.set_facecolor("#161b22")
 
-    # Biểu đồ 1: ΔRF vs BASE
     colors = []
     for _, r in df_plot.iterrows():
         if str(r["Exp_ID"]) == str(base["Exp_ID"]):
@@ -185,7 +364,6 @@ def plot_experiments_compare(
         pad = 0.02 if x_val >= 0 else -0.02
         ax1.text(x_val + pad, i, f"{x_val:+.3f} (RF={r['RF']:.2f})", color="#e6edf3", va="center", ha=ha, fontsize=7.8)
 
-    # Biểu đồ 2: Scatter Max_DD vs Net_Profit
     for _, r in df.iterrows():
         is_b = str(r["Exp_ID"]) == str(base["Exp_ID"])
         is_final = str(r["Decision"]).upper() == "FINAL_MQ5"
@@ -241,7 +419,7 @@ def plot_experiments_compare(
 
 
 # ---------------------------------------------------------------------------
-# CÁC HÀM KIỂM TRA PIPELINE
+# 4. CÁC HÀM KIỂM TRA PIPELINE & REGISTRY
 # ---------------------------------------------------------------------------
 def _check_drive_write(ns: dict) -> bool:
     pdir = ns.get("PROJECT_DIR")
@@ -381,10 +559,11 @@ def upsert_master_csv(ns: dict, status_df: pd.DataFrame) -> str:
 
 
 PIPELINE_STAGES: List[Dict[str, Any]] = [
-    {"stage": "Stage 1", "name": "Bootstrap & Tick Data", "required": True, "vars_any": [], "vars_all": ["times_ms", "bids", "asks", "PROJECT_DIR"], "hint": "Chạy init_stage1() để nạp tick & tạo thư mục project trên Drive."},
+    {"stage": "Stage 1", "name": "Bootstrap & Tick Data", "required": True, "vars_any": [], "vars_all": ["times_ms", "bids", "asks", "PROJECT_DIR"], "hint": "Chạy bootstrap_stage1() để nạp tick & tạo thư mục project trên Drive."},
     {"stage": "Stage 2", "name": "Strategy Simulation", "required": True, "vars_any": ["colab_trades_df"], "vars_all": [], "hint": "Chạy mô phỏng chiến lược để tạo colab_trades_df."},
     {"stage": "Stage 3", "name": "A/B Lab & Filter Sweep", "required": True, "vars_any": ["ab_df", "ab_results_df", "lab_df", "summary"], "vars_all": [], "hint": "Chạy so sánh A/B hoặc tối ưu biến thể."},
-    {"stage": "Stage 4", "name": "MT5 Parity Audit", "required": False, "vars_any": ["mt5_parity_summary", "parity_df", "parity_report"], "vars_all": [], "hint": "Đối chiếu lệnh Colab với file HTML từ MT5 Strategy Tester."},
+    {"stage": "Stage 4 (AI)", "name": "Meta-Labeling Benchmark (LGBM/XGB/LogReg)", "required": True, "vars_any": ["res", "ab_s4_df", "ab_3m_df", "ab_lab_df"], "vars_all": [], "hint": "Chạy ea_core.ai_lab.run_meta_labeling_benchmark()."},
+    {"stage": "Stage 4 (Parity)", "name": "MT5 Parity Audit", "required": False, "vars_any": ["mt5_parity_summary", "parity_df", "parity_report"], "vars_all": [], "hint": "Đối chiếu lệnh Colab với file HTML từ MT5 Strategy Tester."},
     {"stage": "Stage 5", "name": "WFO & Monte Carlo", "required": True, "vars_any": ["mc_stats", "mc_summary", "wfo_df", "wfo_results"], "vars_all": [], "hint": "Chạy Walk-Forward Optimization và 5,000 vòng Monte Carlo."},
     {"stage": "Stage 6", "name": "Release Report (HTML/PDF/.set)", "required": True, "vars_any": ["res_s6", "html_path", "pdf_path"], "vars_all": [], "hint": "Chạy ea_core.stage6.run_stage6_release() để xuất báo cáo chuẩn."},
     {"stage": "Check HTML/PDF", "name": "Kiểm tra đủ file HTML & PDF", "required": True, "vars_any": [], "vars_all": [], "check_fn": _check_html_pdf_ready, "info_fn": _html_pdf_info, "hint": "Chạy Stage 6 để xuất đủ ít nhất 1 file .html và 1 file .pdf."},
