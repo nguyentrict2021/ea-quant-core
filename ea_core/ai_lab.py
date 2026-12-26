@@ -85,8 +85,8 @@ def build_default_meta_features(
         pnl_col = "Profit"
 
     open_ms = (pd.to_datetime(df[time_col], utc=True).astype("datetime64[ns, UTC]").astype("int64") // 1_000_000).to_numpy()
-    # STRICT 0% look-ahead: bar_t[bar_idx] < open_ms (nến đã đóng cửa b-1, khớp MT5 shift=1)
-    bar_idx = np.clip(np.searchsorted(bar_t, open_ms, side="left") - 1, 5, len(bar_t) - 1)
+    # STRICT 0% look-ahead cho mọi tick thực tế (kể cả 03:25:02.149): open_bar = right - 1 -> nến đóng b-1 = right - 2
+    bar_idx = np.clip(np.searchsorted(bar_t, open_ms, side="right") - 2, 5, len(bar_t) - 1)
 
     eps = 1e-9
     atr_b     = np.maximum(atr[bar_idx], eps)

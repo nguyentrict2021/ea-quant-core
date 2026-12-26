@@ -136,7 +136,7 @@ def scan_cell_antipatterns(
         ):
             issues.append(
                 "[LOOKAHEAD_SEARCHSORT] Phát hiện `searchsorted(..., side='right') - 1` trên Open_Time — "
-                "có thể gây Look-Ahead 1 nến (lấy nến đang chạy b thay vì nến đóng b-1). Dùng `side='left' - 1`."
+                "có thể gây Look-Ahead 1 nến (lấy nến đang chạy b thay vì nến đóng b-1). Dùng `searchsorted(..., side='right') - 2` (`open_bar - 1`)."
             )
 
     # 4. Pandas 2.x/3.x int64 ms conversion without datetime64[ns
@@ -1421,8 +1421,8 @@ def audit_stage2_trades(
 
     open_ms = (pd.to_datetime(df["Open_Time_UTC"], utc=True).astype("datetime64[ns, UTC]").astype("int64") // 1_000_000).to_numpy()
     close_ms = (pd.to_datetime(df["Close_Time_UTC"], utc=True).astype("datetime64[ns, UTC]").astype("int64") // 1_000_000).to_numpy()
-    sig_bars = np.clip(np.searchsorted(bt, open_ms, side="left") - 1, 0, max(0, n_bars - 1))
     open_bars = np.clip(np.searchsorted(bt, open_ms, side="right") - 1, 0, max(0, n_bars - 1))
+    sig_bars = np.maximum(0, open_bars - 1)
     close_bars = np.clip(np.searchsorted(bt, close_ms, side="right") - 1, 0, max(0, n_bars - 1))
 
     df["Trade_No"] = np.arange(1, len(df) + 1)
