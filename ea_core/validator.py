@@ -67,11 +67,17 @@ _COND_ENUM_TOKENS = (
     "ABOVE_EQ", "BELOW_EQ", "RISING", "FALLING", "TOUCH_UP", "TOUCH_DOWN",
 )
 
+STAGE1_DIR_CONTRACT_KEYS = (
+    "PROJECT_DIR", "CONFIG_DIR", "CONFIGS_DIR",
+    "LOG_DIR", "LOGS_DIR", "REPORT_DIR", "REPORTS_DIR", "SET_DIR", "SETS_DIR",
+)
+
 
 def scan_cell_antipatterns(
     raw_cell: str,
     project_notebook: Optional[str] = None,
     stage_num: Optional[int] = None,
+    known_ns: Optional[dict] = None,
 ) -> List[str]:
     """
     Quét tĩnh AST trước khi chạy cell trên Colab để chặn các lỗi AI hay sinh ra:
@@ -82,6 +88,7 @@ def scan_cell_antipatterns(
       5. Cấm tự ý bật `ALLOW_NO_OVERLAYS` hoặc `ALLOW_HARDCODED_STAGE2` ở ngoài Stage 1
       6. Stage 2 Modular Condition Guard: bắt buộc dùng `ea_core.signals` (`eval_cond` + `parse_cond`)
          và khai báo điều kiện qua dropdown `#@param` (không gán cứng điều kiện trong code).
+      7. Kiểm tra biến thư mục Stage 1 (`REPORTS_DIR`/`SETS_DIR`...) chưa tồn tại trong `globals()`.
     """
     import ast
 
@@ -187,6 +194,26 @@ def scan_cell_antipatterns(
                                         f"[STAGE2_HARDCODED_COND_STR] Dòng {node.lineno}: Không được gán cứng "
                                         f"`parse_cond(\"{arg0.value}\")` — hãy truyền biến `#@param` (vd `parse_cond(EMA_BUY_COND)`)."
                                     )
+
+    # 7. Undefined Stage 1 directory variable check (tránh NameError kiểu REPORTS_DIR / SETS_DIR)
+    if tree is not None and isinstance(known_ns, dict) and stage_num is not None and stage_num != 1:
+        assigned_in_cell = set()
+        loaded_dirs = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                if isinstance(node.ctx, ast.Store):
+                    assigned_in_cell.add(node.id)
+                elif isinstance(node.ctx, ast.Load) and node.id in STAGE1_DIR_CONTRACT_KEYS:
+                    loaded_dirs.append((node.lineno, node.id))
+        seen_err = set()
+        for ln_no, var_id in loaded_dirs:
+            if var_id not in known_ns and var_id not in assigned_in_cell and var_id not in seen_err:
+                seen_err.add(var_id)
+                avail = [k for k in STAGE1_DIR_CONTRACT_KEYS if k in known_ns]
+                issues.append(
+                    f"[UNDEFINED_STAGE1_DIR_VAR] Dòng {ln_no}: Biến `{var_id}` chưa có trong bộ nhớ Stage 1 "
+                    f"(hiện có: {avail or 'trống — hãy chạy lại Stage 1 với init_stage1()'})."
+                )
 
     return issues
 
@@ -360,7 +387,7 @@ def enable_changelog_guard(
             return
         stg_num = int(m_stg.group(1)) if m_stg.lastindex else None
         proj_nb = ip.user_ns.get("PROJECT_NOTEBOOK")
-        issues = scan_cell_antipatterns(code, project_notebook=proj_nb, stage_num=stg_num)
+        issues = scan_cell_antipatterns(code, project_notebook=proj_nb, stage_num=stg_num, known_ns=ip.user_ns)
         if issues:
             li_html = "".join(f"<li style='margin:3px 0;'>{it}</li>" for it in issues)
             display(HTML(

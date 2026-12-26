@@ -612,9 +612,13 @@ def init_project_dirs(
         "PROJECT_NAME": safe_name,
         "PROJECT_DIR": project_dir,
         "CONFIG_DIR": config_dir,
+        "CONFIGS_DIR": config_dir,
         "LOG_DIR": log_dir,
+        "LOGS_DIR": log_dir,
         "REPORT_DIR": report_dir,
+        "REPORTS_DIR": report_dir,
         "SET_DIR": set_dir,
+        "SETS_DIR": set_dir,
     }
 
 
@@ -628,8 +632,21 @@ def init_stage1(
     force_reload: bool = False,
     drive_root: str = DEFAULT_PROJECTS_ROOT,
     check_github_updates: bool = True,
+    enable_guards: bool = True,
+    strict_guard: bool = True,
+    allow_no_overlays: bool = False,
+    allow_hardcoded_stage2: bool = False,
 ):
     from . import CORE_VERSION
+    from . import validator as _val
+
+    if enable_guards:
+        _val.enable_changelog_guard(
+            strict=strict_guard,
+            allow_no_overlays=allow_no_overlays,
+            allow_hardcoded_stage2=allow_hardcoded_stage2,
+        )
+
     times_ms, bids, asks = bootstrap_stage1(
         symbol=symbol,
         start_date=date_from,
@@ -639,12 +656,20 @@ def init_stage1(
         check_github_updates=check_github_updates,
     )
     dirs = init_project_dirs(ea_name, drive_root=drive_root, verbose=True)
-    print(f"[Stage 1 Ready] {ea_name} {ea_version} | ea_core v{CORE_VERSION} | {symbol} | Target={target_tf} | {len(times_ms):,} ticks loaded.")
+    print(
+        f"[Stage 1 Ready] {ea_name} {ea_version} | ea_core v{CORE_VERSION} | {symbol} | Target={target_tf} | "
+        f"{len(times_ms):,} ticks loaded.\n"
+        f"[OK] Config: {dirs['CONFIG_DIR']} | Reports: {dirs['REPORTS_DIR']} | Sets: {dirs['SETS_DIR']}"
+    )
     return {
         "EA_NAME": ea_name,
         "EA_VERSION": ea_version,
         "SYMBOL": symbol,
         "TARGET_TF": target_tf,
+        "START_DATE": date_from,
+        "END_DATE": date_to,
+        "DATE_FROM": date_from,
+        "DATE_TO": date_to,
         "times_ms": times_ms,
         "bids": bids,
         "asks": asks,
