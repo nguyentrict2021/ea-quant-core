@@ -113,10 +113,12 @@ _VALIDATOR_FIX_DOCS: Dict[str, str] = {
         "]"
     ),
     "CHANGELOG_GUARD": (
-        "# Gọi ở cuối MỌI cell Stage (kể cả Stage 1) để ghi đúng chuẩn Changelog HTML:\n"
+        "# BẮT BUỘC gom toàn bộ HTML trả về từ eui.render_table(...) (KHÔNG dùng df.to_html() thô) vào append_stage_changelog:\n"
+        "h1 = eui.render_summary_table(kpi_df, title='1. KPI Summary')\n"
+        "h2 = eui.render_trades_table(trades_df.head(10), title='2. First 10 Trades')\n"
         "eui.append_stage_changelog(\n"
         "    project_notebook=PROJECT_NOTEBOOK, stage_num=STAGE_NUM, stage_title=STAGE_TITLE,\n"
-        "    inputs_dict=inputs_meta, result_table_html=table_html, summary_metrics=summary_metrics,\n"
+        "    inputs_dict=inputs_meta, result_table_html=h1 + h2, summary_metrics=summary_metrics,\n"
         ")"
     ),
     "STAGE_DATA_GUARD": (
@@ -441,10 +443,13 @@ def verify_changelog_written(
     stage_num: Optional[int] = None,
     project_notebook: Optional[str] = None,
     require_drive_if_mounted: bool = True,
+    rendered_tbl_ids: Optional[List[str]] = None,
 ) -> Tuple[bool, str]:
     """
     Xác minh THỰC TẾ cell Stage vừa chạy đã ghi file changelog đúng chuẩn:
-      /content/drive/MyDrive/EA_Reports/<PROJECT_NAME>/<PROJECT_NAME>_changelog.html
+      1. Đã gọi `append_stage_changelog(...)` trong lần chạy này và file tồn tại đúng chuẩn Drive.
+      2. Không dùng `df.to_html()` thô (phải dùng HTML từ `eui.render_table(...)` có class `ea-ui-tbl`).
+      3. Ghi ĐẦY ĐỦ toàn bộ các bảng vừa hiển thị trên Colab (`rendered_tbl_ids`) vào Changelog HTML.
     """
     expected_proj = os.path.splitext(os.path.basename(str(project_notebook)))[0] if project_notebook else "<PROJECT_NAME>"
     expected_fmt = f"/content/drive/MyDrive/EA_Reports/{expected_proj}/{expected_proj}_changelog.html"
@@ -471,6 +476,25 @@ def verify_changelog_written(
             f"Google Drive đã mount nhưng Changelog đang ghi ra `{w_path}` thay vì `{expected_fmt}`."
         )
 
+    ea_cnt = int(last_write.get("ea_tbl_count", 0))
+    raw_cnt = int(last_write.get("raw_table_count", 0))
+    if raw_cnt > 0 and ea_cnt == 0:
+        return False, (
+            f"[CHANGELOG_RAW_TO_HTML] Stage {stage_num} đang truyền `df.to_html()` thô vào `append_stage_changelog` "
+            f"thay vì HTML chuẩn từ `eui.render_table(...)` (nên bảng trong Changelog HTML bị vỡ/khác Colab)!"
+        )
+
+    ren_ids = list(rendered_tbl_ids or [])
+    if ren_ids:
+        matched = set(last_write.get("matched_tbl_ids") or [])
+        missing_cnt = len([tid for tid in ren_ids if tid not in matched])
+        if missing_cnt > 0:
+            return False, (
+                f"[CHANGELOG_MISSING_RENDERED_TABLES] Stage {stage_num} vừa hiển thị {len(ren_ids)} bảng trên Colab "
+                f"nhưng chỉ ghi {len(ren_ids) - missing_cnt}/{len(ren_ids)} bảng vào Changelog HTML (thiếu {missing_cnt} bảng)! "
+                f"Hãy cộng dồn toàn bộ HTML trả về từ `eui.render_table(...)` (vd `h1 + h2 + h3`) vào `result_table_html`."
+            )
+
     return True, w_path
 
 
@@ -494,8 +518,8 @@ def enable_changelog_guard(
         2) Nếu là cell Stage 6 Release (`run_stage6_standard` / `run_stage6_release`),
            kiểm tra `CHART_OVERLAYS` ngay trước khi chạy.
     - post_run_cell:
-        Xác minh THỰC TẾ mọi cell Stage (kể cả Stage 1) đã thực thi `append_stage_changelog(...)`
-        và xuất ra file đúng định dạng `/content/drive/MyDrive/EA_Reports/<PROJECT>/<PROJECT>_changelog.html`.
+        Xác minh THỰC TẾ mọi cell Stage (kể cả Stage 1) đã thực thi `append_stage_changelog(...)`,
+        không dùng `df.to_html()` thô, và ghi đầy đủ 100% các bảng vừa hiển thị trên Colab.
     """
     global _CHANGELOG_GUARD_REGISTERED, _ALLOW_NO_OVERLAYS, _ALLOW_HARDCODED_STAGE2
     _ALLOW_NO_OVERLAYS = bool(allow_no_overlays)
@@ -523,6 +547,11 @@ def enable_changelog_guard(
 
     def _pre_check_cell(info):
         cell_clock["start_ts"] = datetime.now(timezone.utc).timestamp()
+        try:
+            from . import ui as _eui
+            _eui._RENDERED_TABLES_IN_CELL.clear()
+        except Exception:
+            pass
         if not enable_static_guard:
             return
         code = (getattr(info, "raw_cell", "") or "")
@@ -568,12 +597,14 @@ def enable_changelog_guard(
 
         from . import ui as _eui
         last_w = getattr(_eui, "_LAST_CHANGELOG_WRITE", None)
+        ren_ids = list(getattr(_eui, "_RENDERED_TABLES_IN_CELL", []) or [])
         proj_nb = ip.user_ns.get("PROJECT_NOTEBOOK")
         ok, detail = verify_changelog_written(
             last_w,
             ref_ts=cell_clock["start_ts"],
             stage_num=stg_num,
             project_notebook=proj_nb,
+            rendered_tbl_ids=ren_ids,
         )
         if not ok:
             doc_txt = _VALIDATOR_FIX_DOCS["CHANGELOG_GUARD"]

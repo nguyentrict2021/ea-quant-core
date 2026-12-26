@@ -20,6 +20,7 @@ except ImportError:
 from .validator import enable_changelog_guard  # noqa: F401
 
 _LAST_CHANGELOG_WRITE: Dict[str, Any] = {}
+_RENDERED_TABLES_IN_CELL: List[str] = []
 
 
 def get_colab_notebook_name(default: str = "EA_Project.ipynb") -> str:
@@ -398,6 +399,7 @@ def render_table(
 </div>
 """
     if show_html:
+        _RENDERED_TABLES_IN_CELL.append(tbl_id)
         display(HTML(html))
     return html
 
@@ -601,11 +603,15 @@ def append_stage_changelog(
         f.write(doc)
 
     global _LAST_CHANGELOG_WRITE
+    _r_html = str(result_table_html or "")
     _LAST_CHANGELOG_WRITE = {
         "ts": datetime.datetime.now(datetime.timezone.utc).timestamp(),
         "path": os.path.abspath(html_path),
         "stage_num": int(stage_num),
         "proj_name": proj_name,
+        "ea_tbl_count": _r_html.count("ea-ui-tbl"),
+        "raw_table_count": _r_html.lower().count("<table"),
+        "matched_tbl_ids": [tid for tid in _RENDERED_TABLES_IN_CELL if tid in _r_html],
     }
 
     if show_saved_msg:
