@@ -142,9 +142,112 @@ def require_stage_data(
         missing_parts.append(" hoặc ".join(req_any))
 
     if missing_parts:
-        raise RuntimeError(
+        msg = (
             f"[{stage_name}] Không tìm thấy dữ liệu bắt buộc: {' | '.join(missing_parts)}. "
             f"Hãy chạy lại {run_first} trước!"
+        )
+        try:
+            display(HTML(
+                f"<div style='margin:8px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+                f"border-radius:6px;color:#ffa198;font-size:13px;'>"
+                f"<b style='color:#f85149;'>⛔ THIẾU STAGE TIÊN QUYẾT — {stage_name}</b><br>"
+                f"Thiếu biến: <code>{' | '.join(missing_parts)}</code><br>"
+                f"👉 Vui lòng chạy lại <b style='color:#ffd740;'>{run_first}</b> trước rồi chạy lại cell này."
+                f"</div>"
+            ))
+        except Exception:
+            pass
+        raise RuntimeError(msg)
+
+
+def ensure_stage_ready(
+    ns: dict,
+    *,
+    stage_name: str = "Stage hiện tại",
+    run_first: str = "Stage 1 → Stage 2 & 3",
+    required_all: Optional[List[str]] = None,
+    required_any: Optional[List[str]] = None,
+    required_core_attrs: Optional[List[str]] = None,
+    auto_refresh_core: bool = True,
+    auto_load_stage1_ticks: bool = True,
+    auto_runners: Optional[Dict[str, Callable[[], None]]] = None,
+    git_ref: str = "main",
+) -> None:
+    """
+    Chốt kiểm soát & tự phục hồi Stage tiên quyết:
+      1. Kiểm tra API mới của `ea_core.validator` (`required_core_attrs`). Nếu thiếu -> thông báo
+         cần Stage 1 và tự động `pip install --force-reinstall` + reload `ea_core` khi `auto_refresh_core=True`.
+      2. Nếu thiếu Tick Data (`times_ms`, `bids`, `asks`) và `auto_load_stage1_ticks=True` -> thông báo
+         và tự động chạy lại `bootstrap_stage1(...)` (Stage 1) để nạp vào `ns`.
+      3. Nếu thiếu biến của Stage trước (`required_all` / `required_any`) và có `auto_runners` -> tự chạy
+         runner tương ứng; nếu vẫn thiếu -> hiện khung đỏ báo rõ cần chạy Stage nào trước và dừng an toàn.
+    """
+    import importlib
+    import subprocess
+    import sys
+
+    # 1. Kiểm tra phiên bản ea_core trên runtime (Stage 1 Core)
+    req_attrs = list(required_core_attrs or ["assert_cross_table_consistency", "update_base_history"])
+    missing_attrs = [a for a in req_attrs if not hasattr(sys.modules[__name__], a)]
+    if missing_attrs:
+        banner = (
+            f"⚠️ [{stage_name}] Runtime đang dùng ea_core bản cũ (thiếu {', '.join(missing_attrs)} — "
+            f"cần chạy lại Stage 1). "
+            + ("Đang tự động nạp lại ea-quant-core từ GitHub..." if auto_refresh_core else "Hãy chạy lại Stage 1 trước!")
+        )
+        print(banner)
+        if not auto_refresh_core:
+            raise RuntimeError(banner)
+        tok = ""
+        try:
+            from google.colab import userdata
+            tok = (userdata.get("GH_TOKEN") or "").strip()
+        except Exception:
+            pass
+        url = f"git+https://{tok + '@' if tok else ''}github.com/nguyentrict2021/ea-quant-core.git@{git_ref}"
+        subprocess.check_call([
+            sys.executable, "-m", "pip", "install", "-q",
+            "--force-reinstall", "--no-cache-dir", "--no-deps", url,
+        ])
+        for mod_name in ("ea_core", "ea_core.colab_io", "ea_core.ui", "ea_core.validator", "ea_core.ai_lab", "ea_core.exec_numba", "ea_core.tick_parity"):
+            if mod_name in sys.modules:
+                importlib.reload(sys.modules[mod_name])
+        print(f"✅ [{stage_name}] Đã tự động cập nhật & reload ea-quant-core@{git_ref}.")
+
+    # 2. Tự động chạy lại bước nạp Tick Data (Stage 1) nếu bị thiếu trong RAM
+    need_ticks = (
+        auto_load_stage1_ticks
+        and (
+            ("times_ms" in (required_all or []))
+            or (ns.get("times_ms") is None)
+        )
+    )
+    if need_ticks and (ns.get("times_ms") is None or ns.get("bids") is None or ns.get("asks") is None):
+        sym = str(ns.get("SYMBOL", "XAUUSD"))
+        d0  = str(ns.get("START_DATE", "2024-01-01"))
+        d1  = str(ns.get("END_DATE", "2026-12-31"))
+        print(f"⚠️ [{stage_name}] Thiếu Tick Data trong RAM (chưa chạy Stage 1) → Tự động chạy lại Stage 1 ({sym} {d0}→{d1})...")
+        from ea_core.colab_io import bootstrap_stage1
+        t_ms, b_a, a_a = bootstrap_stage1(sym, d0, d1, False)
+        ns["times_ms"], ns["bids"], ns["asks"] = t_ms, b_a, a_a
+
+    # 3. Tự động chạy runner cho các biến còn thiếu (nếu notebook có đăng ký)
+    if auto_runners:
+        for var_name, runner_fn in auto_runners.items():
+            v = ns.get(var_name)
+            is_missing = (v is None) or (isinstance(v, (pd.DataFrame, pd.Series)) and len(v) == 0)
+            if is_missing and callable(runner_fn):
+                print(f"⚠️ [{stage_name}] Thiếu '{var_name}' → Đang tự động chạy lại bước tiên quyết...")
+                runner_fn()
+
+    # 4. Chốt kiểm tra cuối cùng qua require_stage_data (hiện khung đỏ + báo rõ Stage cần chạy trước)
+    if required_all or required_any:
+        require_stage_data(
+            ns,
+            required_all=required_all,
+            required_any=required_any,
+            stage_name=stage_name,
+            run_first=run_first,
         )
 
 
