@@ -19,6 +19,8 @@ except ImportError:
 # giữ re-export tại đây để tương thích ngược với các notebook cũ gọi eui.enable_changelog_guard()
 from .validator import enable_changelog_guard  # noqa: F401
 
+_LAST_CHANGELOG_WRITE: Dict[str, Any] = {}
+
 
 def get_colab_notebook_name(default: str = "EA_Project.ipynb") -> str:
     """Lấy tự động tên file .ipynb đang mở trên Google Colab."""
@@ -433,6 +435,14 @@ def append_stage_changelog(
 
     with open(html_path, "w", encoding="utf-8") as f:
         f.write(doc)
+
+    global _LAST_CHANGELOG_WRITE
+    _LAST_CHANGELOG_WRITE = {
+        "ts": datetime.datetime.now(datetime.timezone.utc).timestamp(),
+        "path": os.path.abspath(html_path),
+        "stage_num": int(stage_num),
+        "proj_name": proj_name,
+    }
 
     if show_saved_msg:
         print(f"✅ Updated Changelog:\n  - {html_path}")

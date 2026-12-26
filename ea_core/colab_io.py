@@ -661,7 +661,32 @@ def init_stage1(
         f"{len(times_ms):,} ticks loaded.\n"
         f"[OK] Config: {dirs['CONFIG_DIR']} | Reports: {dirs['REPORTS_DIR']} | Sets: {dirs['SETS_DIR']}"
     )
+
+    from . import ui as _eui
+    proj_nb = _eui.get_colab_notebook_name(default=f"{dirs['PROJECT_NAME']}.ipynb")
+    s1_df = pd.DataFrame([{
+        "EA_Name": ea_name, "Version": ea_version, "Symbol": symbol,
+        "TF": target_tf, "Date_Range": f"{date_from} → {date_to}",
+        "Ticks": int(len(times_ms)), "Core_Ver": f"v{CORE_VERSION}",
+    }])
+    s1_tbl = _eui.render_table(s1_df, title=f"🗄️ Stage 1 [{ea_name}]: Core & Tick Data Ready", show_html=False)
+    _eui.append_stage_changelog(
+        project_notebook=proj_nb,
+        stage_num=1,
+        stage_title=f"Stage 1 [{ea_name}]: Nạp Core v{CORE_VERSION} & Tick Data ({symbol})",
+        inputs_dict={
+            "SYMBOL": symbol, "TARGET_TF": target_tf,
+            "DATE_RANGE": f"{date_from} → {date_to}",
+            "STRICT_GUARD": strict_guard,
+            "ALLOW_NO_OVERLAYS": allow_no_overlays,
+            "ALLOW_HARDCODED_STAGE2": allow_hardcoded_stage2,
+        },
+        result_table_html=s1_tbl,
+        summary_metrics={"Ticks": int(len(times_ms))},
+    )
+
     return {
+        "PROJECT_NOTEBOOK": proj_nb,
         "EA_NAME": ea_name,
         "EA_VERSION": ea_version,
         "SYMBOL": symbol,

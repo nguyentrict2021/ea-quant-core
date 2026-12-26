@@ -341,8 +341,47 @@ def validate_chart_overlays(
     return passed, issues, norm
 
 
+def verify_changelog_written(
+    last_write: Optional[dict],
+    ref_ts: float,
+    stage_num: Optional[int] = None,
+    project_notebook: Optional[str] = None,
+    require_drive_if_mounted: bool = True,
+) -> Tuple[bool, str]:
+    """
+    Xác minh THỰC TẾ cell Stage vừa chạy đã ghi file changelog đúng chuẩn:
+      /content/drive/MyDrive/EA_Reports/<PROJECT_NAME>/<PROJECT_NAME>_changelog.html
+    """
+    expected_proj = os.path.splitext(os.path.basename(str(project_notebook)))[0] if project_notebook else "<PROJECT_NAME>"
+    expected_fmt = f"/content/drive/MyDrive/EA_Reports/{expected_proj}/{expected_proj}_changelog.html"
+
+    if not isinstance(last_write, dict) or float(last_write.get("ts", 0.0)) < float(ref_ts):
+        return False, (
+            f"Stage {stage_num if stage_num is not None else '?'} chưa ghi Changelog trong lần chạy này! "
+            f"Bắt buộc phải gọi `eui.append_stage_changelog(...)` để xuất ra đúng định dạng:\n"
+            f"Updated Changelog:\n  - {expected_fmt}"
+        )
+
+    w_path = str(last_write.get("path", "")).replace("\\", "/")
+    if not w_path or not os.path.isfile(w_path):
+        return False, f"File Changelog báo đã ghi nhưng không tồn tại trên đĩa: `{w_path}`."
+
+    if not w_path.endswith("_changelog.html") or "/EA_Reports/" not in w_path:
+        return False, (
+            f"Đường dẫn Changelog `{w_path}` không đúng định dạng chuẩn "
+            f"`.../EA_Reports/<PROJECT_NAME>/<PROJECT_NAME>_changelog.html`."
+        )
+
+    if require_drive_if_mounted and os.path.exists("/content/drive/MyDrive") and not w_path.startswith("/content/drive/MyDrive/EA_Reports/"):
+        return False, (
+            f"Google Drive đã mount nhưng Changelog đang ghi ra `{w_path}` thay vì `{expected_fmt}`."
+        )
+
+    return True, w_path
+
+
 def enable_changelog_guard(
-    stage_pattern: str = r"^\s*#@title\s+Stage\s+(\d+)",
+    stage_pattern: str = r"^\s*#@title\b.*?\bStage\s+(\d+)",
     required_call: str = "append_stage_changelog",
     strict: bool = False,
     enable_static_guard: bool = True,
@@ -351,16 +390,18 @@ def enable_changelog_guard(
 ) -> None:
     """
     Chốt bảo vệ toàn cục kích hoạt từ Stage 1 (IPython pre_run_cell + post_run_cell):
+    - Bắt mọi cell `#@title ... Stage <số>` (kể cả có emoji ở đầu và bao gồm cả Stage 1!).
     - `allow_no_overlays` (mặc định False): CHỈ được cấu hình tại Stage 1.
     - `allow_hardcoded_stage2` (mặc định False): CHỈ được cấu hình tại Stage 1.
     - pre_run_cell:
         1) Quét tĩnh AST chặn hardcode `assert len(...) == <số>`, sai tên notebook,
            Look-Ahead `side='right'`, lỗi Pandas ms, cấm override cờ Stage 1,
-           và bắt buộc Stage 2 dùng `ea_core.signals` + dropdown `#@param`.
+           bắt buộc Stage 2 dùng `ea_core.signals` + dropdown `#@param`, và kiểm tra biến thư mục Stage 1.
         2) Nếu là cell Stage 6 Release (`run_stage6_standard` / `run_stage6_release`),
-           kiểm tra `CHART_OVERLAYS` ngay trước khi chạy để không tốn thời gian vẽ ảnh trống.
-    - post_run_cell: Kiểm tra mọi cell `#@title Stage <số>` phải gọi `append_stage_changelog`
-      (hoặc `run_stage6_standard` / `# skip append_stage_changelog`).
+           kiểm tra `CHART_OVERLAYS` ngay trước khi chạy.
+    - post_run_cell:
+        Xác minh THỰC TẾ mọi cell Stage (kể cả Stage 1) đã thực thi `append_stage_changelog(...)`
+        và xuất ra file đúng định dạng `/content/drive/MyDrive/EA_Reports/<PROJECT>/<PROJECT>_changelog.html`.
     """
     global _CHANGELOG_GUARD_REGISTERED, _ALLOW_NO_OVERLAYS, _ALLOW_HARDCODED_STAGE2
     _ALLOW_NO_OVERLAYS = bool(allow_no_overlays)
@@ -377,8 +418,10 @@ def enable_changelog_guard(
         return
 
     stage_re = re.compile(stage_pattern, re.IGNORECASE | re.MULTILINE)
+    cell_clock = {"start_ts": datetime.now(timezone.utc).timestamp()}
 
     def _pre_check_cell(info):
+        cell_clock["start_ts"] = datetime.now(timezone.utc).timestamp()
         if not enable_static_guard:
             return
         code = (getattr(info, "raw_cell", "") or "")
@@ -412,28 +455,41 @@ def enable_changelog_guard(
         code = (getattr(result.info, "raw_cell", "") or "")
         if result.error_in_exec is not None or result.error_before_exec is not None:
             return
-        if not stage_re.search(code):
+        m_stg = stage_re.search(code)
+        if not m_stg:
             return
         if "# skip append_stage_changelog" in code:
             return
-        if required_call not in code and "run_stage6_standard" not in code:
-            msg = (
-                f"⚠️ [VALIDATOR GUARD] Cell Stage này chưa gọi `{required_call}(...)` — "
-                f"kết quả chạy chưa được ghi vào changelog HTML!"
-            )
+        stg_num = int(m_stg.group(1)) if m_stg.lastindex else None
+
+        from . import ui as _eui
+        last_w = getattr(_eui, "_LAST_CHANGELOG_WRITE", None)
+        proj_nb = ip.user_ns.get("PROJECT_NOTEBOOK")
+        ok, detail = verify_changelog_written(
+            last_w,
+            ref_ts=cell_clock["start_ts"],
+            stage_num=stg_num,
+            project_notebook=proj_nb,
+        )
+        if not ok:
+            msg = f"⛔ [VALIDATOR CHANGELOG GUARD] {detail}"
+            display(HTML(
+                f"<div style='margin:10px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+                f"border-radius:6px;color:#ffa198;font-size:12.5px;font-family:Segoe UI,Arial,sans-serif;'>"
+                f"<b style='color:#f85149;'>⛔ THIẾU GHI CHANGELOG HTML (Stage {stg_num})</b><br>"
+                f"{detail.replace(chr(10), '<br>')}"
+                f"</div>"
+            ))
             if strict:
                 raise RuntimeError(msg)
-            display(HTML(
-                f'<div style="margin-top:8px;padding:8px 12px;border-radius:6px;'
-                f'background:#3b2e00;border-left:4px solid #ffd740;color:#ffd740;'
-                f'font-family:Segoe UI,Arial,sans-serif;font-size:12.5px;font-weight:600;">'
-                f'{msg}</div>'
-            ))
 
     ip.events.register("pre_run_cell", _pre_check_cell)
     ip.events.register("post_run_cell", _post_check_cell)
     _CHANGELOG_GUARD_REGISTERED = True
-    print(f"✅ Stage 1 Guards đã bật: AST Static Guard + Overlay Guard (ALLOW_NO_OVERLAYS={_ALLOW_NO_OVERLAYS}) + Changelog Guard.")
+    print(
+        f"✅ Stage 1 Guards đã bật: AST Static Guard + Overlay Guard (ALLOW_NO_OVERLAYS={_ALLOW_NO_OVERLAYS}) "
+        f"+ Stage 2 Modular Guard (ALLOW_HARDCODED_STAGE2={_ALLOW_HARDCODED_STAGE2}) + Runtime Changelog Guard (Stage 1→6)."
+    )
 
 
 enable_stage1_guards = enable_changelog_guard
