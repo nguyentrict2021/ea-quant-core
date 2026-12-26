@@ -150,7 +150,18 @@ _VALIDATOR_FIX_DOCS: Dict[str, str] = {
         ")\n"
         "# Và nối stage2_audit['html'] vào result_table_html khi gọi eui.append_stage_changelog(...)"
     ),
+    "HARDCODED_BASE_REF": (
+        "# KHÔNG gán cứng chuỗi base_ref (vd 'B3_REF') trong Stage 3+ — hãy đọc động từ base_history hoặc biến Base của Stage trước:\n"
+        "base_ref = (base_state['current']['Plan'] if isinstance(globals().get('base_state'), dict) else globals().get('CURRENT_BASE_PLAN', 'BASE'))\n"
+        "# Dùng biến động trong cả log_experiment và append_stage_changelog:\n"
+        "val.log_experiment(..., is_base=(exp_id == base_ref))\n"
+        "ui.append_stage_changelog(..., inputs_dict={'num_variants': len(grid), 'base_ref': base_ref})"
+    ),
 }
+
+_BASE_REF_KEY_NAMES = (
+    "base_ref", "base_plan", "champion_plan", "champion", "base_id", "current_base",
+)
 
 
 def _validator_doc_html(doc_text: str) -> str:
@@ -326,6 +337,53 @@ def scan_cell_antipatterns(
                     f"[UNDEFINED_STAGE1_DIR_VAR] Dòng {ln_no}: Biến `{var_id}` chưa có trong bộ nhớ Stage 1 "
                     f"(hiện có: {avail or 'trống — hãy chạy lại Stage 1 với init_stage1()'})."
                 )
+
+    # 8. Hardcoded Base reference check in Stage 3+ (inputs_dict={'base_ref': 'B3_REF'}, is_base=(exp_id == 'B3_REF'))
+    if tree is not None and stage_num is not None and stage_num >= 3 and "# skip base_ref_guard" not in raw_cell:
+        _ignore_vals = {"", "AUTO", "NONE", "N/A"}
+
+        def _check_dict_for_hardcoded_base(dict_node: ast.Dict, ctx_label: str) -> None:
+            for k_node, v_node in zip(dict_node.keys, dict_node.values):
+                if (
+                    isinstance(k_node, ast.Constant)
+                    and isinstance(k_node.value, str)
+                    and k_node.value.strip().lower() in _BASE_REF_KEY_NAMES
+                    and isinstance(v_node, ast.Constant)
+                    and isinstance(v_node.value, str)
+                    and v_node.value.strip().upper() not in _ignore_vals
+                ):
+                    issues.append(
+                        f"[HARDCODED_BASE_REF] Dòng {v_node.lineno}: Đang gán cứng `{k_node.value!r}: {v_node.value!r}` "
+                        f"trong `{ctx_label}`! Hãy đọc động từ `base_state['current']['Plan']` hoặc biến Base của Stage trước."
+                    )
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id in ("inputs_dict", "inputs_meta"):
+                        _check_dict_for_hardcoded_base(node.value, tgt.id)
+            elif isinstance(node, ast.Call):
+                fn_name = (
+                    node.func.id if isinstance(node.func, ast.Name)
+                    else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+                )
+                if fn_name == "append_stage_changelog":
+                    for kw in node.keywords:
+                        if kw.arg == "inputs_dict" and isinstance(kw.value, ast.Dict):
+                            _check_dict_for_hardcoded_base(kw.value, "append_stage_changelog(inputs_dict=...)")
+                elif fn_name == "log_experiment":
+                    for kw in node.keywords:
+                        if kw.arg == "is_base" and isinstance(kw.value, ast.Compare):
+                            for comp in kw.value.comparators:
+                                if (
+                                    isinstance(comp, ast.Constant)
+                                    and isinstance(comp.value, str)
+                                    and comp.value.strip().upper() not in _ignore_vals
+                                ):
+                                    issues.append(
+                                        f"[HARDCODED_BASE_REF] Dòng {comp.lineno}: Đang gán cứng `is_base=(... == {comp.value!r})` "
+                                        f"trong `log_experiment(...)`! Hãy so sánh với biến `base_ref` đọc động từ Stage trước / `base_history.json`."
+                                    )
 
     return issues
 
@@ -513,6 +571,37 @@ def verify_changelog_written(
                 f"nhưng chỉ ghi {len(ren_ids) - missing_cnt}/{len(ren_ids)} bảng vào Changelog HTML (thiếu {missing_cnt} bảng)! "
                 f"Hãy cộng dồn toàn bộ HTML trả về từ `eui.render_table(...)` (vd `h1 + h2 + h3`) vào `result_table_html`."
             )
+
+    if stage_num is not None and int(stage_num) >= 3:
+        in_dict = last_write.get("inputs_dict") or {}
+        if isinstance(in_dict, dict):
+            proj_n = str(last_write.get("proj_name") or expected_proj)
+            hist_path = os.path.join(os.path.dirname(w_path), f"{proj_n}_base_history.json")
+            if os.path.isfile(hist_path):
+                try:
+                    with open(hist_path, "r", encoding="utf-8") as _hf:
+                        _hs = json.load(_hf)
+                    valid_plans = set()
+                    cur_plan = str((_hs.get("current") or {}).get("Plan", "")).strip()
+                    if cur_plan:
+                        valid_plans.add(cur_plan.lower())
+                    hist_list = _hs.get("history") or []
+                    if len(hist_list) >= 2:
+                        prev_plan = str((hist_list[-2] or {}).get("Plan", "")).strip()
+                        if prev_plan:
+                            valid_plans.add(prev_plan.lower())
+                    if valid_plans:
+                        for _k, _v in in_dict.items():
+                            if str(_k).strip().lower() in _BASE_REF_KEY_NAMES:
+                                _vs = str(_v or "").strip()
+                                if _vs and _vs.upper() not in ("AUTO", "NONE", "N/A") and _vs.lower() not in valid_plans:
+                                    return False, (
+                                        f"[CHANGELOG_BASE_REF_MISMATCH] Stage {stage_num} ghi `{_k}={_vs!r}` vào Changelog "
+                                        f"nhưng Base thực tế trong `{os.path.basename(hist_path)}` là `{cur_plan}`! "
+                                        f"Hãy đọc động từ `base_state['current']['Plan']` thay vì gán cứng."
+                                    )
+                except Exception:
+                    pass
 
     return True, w_path
 

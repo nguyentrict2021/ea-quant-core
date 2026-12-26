@@ -612,6 +612,7 @@ def append_stage_changelog(
         "ea_tbl_count": _r_html.count("ea-ui-tbl"),
         "raw_table_count": _r_html.lower().count("<table"),
         "matched_tbl_ids": [tid for tid in _RENDERED_TABLES_IN_CELL if tid in _r_html],
+        "inputs_dict": dict(inputs_dict or {}),
     }
 
     if show_saved_msg:
