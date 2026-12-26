@@ -637,8 +637,12 @@ def init_stage1(
     allow_no_overlays: bool = False,
     allow_hardcoded_stage2: bool = False,
 ):
+    import importlib
     from . import CORE_VERSION
+    from . import ui as _eui
     from . import validator as _val
+    importlib.reload(_eui)
+    importlib.reload(_val)
 
     if enable_guards:
         _val.enable_changelog_guard(
