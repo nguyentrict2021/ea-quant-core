@@ -256,7 +256,7 @@ def append_stage_changelog(
     - Nhúng sẵn JS sort (eaSortTable) để các bảng trong file HTML mở từ Drive cũng sort được
       và vẫn khóa dòng Baseline ở hàng 1.
     """
-    if not os.path.exists("/content/drive/MyDrive"):
+    if drive_root.startswith("/content/drive/MyDrive") and not os.path.exists("/content/drive/MyDrive"):
         return None
 
     if not project_notebook:
