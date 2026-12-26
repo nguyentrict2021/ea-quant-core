@@ -62,6 +62,7 @@ def get_experiments_csv_path(custom_path: Optional[str] = None) -> str:
 def scan_cell_antipatterns(
     raw_cell: str,
     project_notebook: Optional[str] = None,
+    stage_num: Optional[int] = None,
 ) -> List[str]:
     """
     Quét tĩnh AST trước khi chạy cell trên Colab để chặn các lỗi AI hay sinh ra:
@@ -69,6 +70,7 @@ def scan_cell_antipatterns(
       2. Hardcode tên notebook sai với `PROJECT_NOTEBOOK` đang mở
       3. Nguy cơ Look-Ahead: `searchsorted(..., side="right") - 1` trên dữ liệu Open_Time
       4. Lỗi đơn vị thời gian Pandas 2.x/3.x: `.astype("int64") // 1_000_000` thiếu `datetime64[ns`
+      5. Cấm tự ý bật `ALLOW_NO_OVERLAYS = True` ở ngoài Stage 1
     """
     import ast
 
@@ -76,7 +78,7 @@ def scan_cell_antipatterns(
     if not raw_cell or "# skip static_guard" in raw_cell:
         return issues
 
-    # 1. AST check: assert len(...) == <hardcoded int > 1>
+    # 1 & 5. AST checks: hardcoded len assert + illegal ALLOW_NO_OVERLAYS outside Stage 1
     try:
         tree = ast.parse(raw_cell)
         for node in ast.walk(tree):
@@ -94,6 +96,13 @@ def scan_cell_antipatterns(
                         issues.append(
                             f"[HARDCODED_LEN_ASSERT] Dòng {node.lineno}: Phát hiện `assert len(...) == {comp.value}` "
                             f"(gán số tĩnh!). Hãy so sánh động với `base_cur['Trades']` hoặc bỏ hardcode."
+                        )
+            elif stage_num is not None and stage_num != 1 and isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == "ALLOW_NO_OVERLAYS":
+                        issues.append(
+                            f"[ILLEGAL_ALLOW_NO_OVERLAYS_OVERRIDE] Dòng {node.lineno}: "
+                            f"`ALLOW_NO_OVERLAYS` chỉ được phép cấu hình trong Stage 1!"
                         )
     except SyntaxError:
         pass
@@ -130,22 +139,158 @@ def scan_cell_antipatterns(
     return issues
 
 
+_ALLOW_NO_OVERLAYS = False
+
+
+def normalize_chart_overlays(overlays: Any) -> List[Dict[str, Any]]:
+    """
+    Chuẩn hóa `CHART_OVERLAYS` (hỗ trợ list[dict] hoặc dict[name -> array/spec])
+    về danh sách chuẩn: [{"name", "kind", "panel", "data", ...}, ...].
+    """
+    if not overlays:
+        return []
+    out: List[Dict[str, Any]] = []
+    if isinstance(overlays, dict):
+        for k, v in overlays.items():
+            if isinstance(v, dict):
+                item = dict(v)
+                item.setdefault("name", str(k))
+                item.setdefault("kind", "line")
+                item.setdefault("panel", "main")
+                out.append(item)
+            elif v is not None:
+                out.append({"name": str(k), "kind": "line", "panel": "main", "data": v})
+    elif isinstance(overlays, (list, tuple)):
+        for i, v in enumerate(overlays):
+            if isinstance(v, dict):
+                item = dict(v)
+                item.setdefault("name", f"Overlay_{i+1}")
+                item.setdefault("kind", "line")
+                item.setdefault("panel", "main")
+                out.append(item)
+    return out
+
+
+def validate_chart_overlays(
+    ns: Optional[dict] = None,
+    *,
+    chart_overlays: Any = None,
+    series_dict: Optional[dict] = None,
+    n_bars: Optional[int] = None,
+    strict: bool = True,
+    stage_name: str = "Stage 6",
+) -> Tuple[bool, List[str], List[Dict[str, Any]]]:
+    """
+    Kiểm tra hợp đồng minh họa biểu đồ mở (`CHART_OVERLAYS` / `series_dict`) trước khi vẽ Stage 6:
+      - Mặc định `_ALLOW_NO_OVERLAYS = False` (chỉ cấu hình được ở Stage 1).
+      - Bắt buộc có ít nhất 1 overlay (line/bar/band/hline/box/zone trên main hoặc subpanel).
+      - Mọi mảng dữ liệu 1D phải khớp `n_bars` và không bị toàn NaN.
+    """
+    raw = chart_overlays
+    if raw is None and isinstance(ns, dict):
+        raw = ns.get("CHART_OVERLAYS")
+    norm = normalize_chart_overlays(raw)
+
+    # Bổ sung từ series_dict nếu người dùng truyền riêng series_dict
+    if not norm and series_dict:
+        norm = normalize_chart_overlays(series_dict)
+
+    if n_bars is None and isinstance(ns, dict):
+        for k in ("bar_c", "bar_close", "b_close"):
+            arr_c = ns.get(k)
+            if arr_c is not None:
+                n_bars = len(arr_c)
+                break
+
+    issues: List[str] = []
+    if not norm:
+        if not _ALLOW_NO_OVERLAYS:
+            issues.append(
+                "[MISSING_CHART_OVERLAYS] Chưa khai báo `CHART_OVERLAYS` (hoặc `series_dict`) để minh họa "
+                "chỉ báo / Price Action lên ảnh Stage 6! Hãy khai báo `CHART_OVERLAYS` ở Stage 2 & 3 "
+                "(ví dụ: `CHART_OVERLAYS = [{'name':'VWAP','kind':'line','panel':'main','data':vwap_a}, ...]`), "
+                "hoặc chỉ khi chiến lược thuần nến mới bật `ALLOW_NO_OVERLAYS = True` trong Stage 1."
+            )
+    else:
+        for ov in norm:
+            name = str(ov.get("name", "Overlay"))
+            kind = str(ov.get("kind", "line")).lower()
+            panel = str(ov.get("panel", "main")).lower()
+            if panel not in ("main", "sub"):
+                issues.append(f"[INVALID_OVERLAY_PANEL] '{name}' có panel='{panel}' không hợp lệ (chỉ hỗ trợ 'main' hoặc 'sub').")
+
+            if kind in ("line", "bar"):
+                data = ov.get("data")
+                if data is None:
+                    issues.append(f"[OVERLAY_MISSING_DATA] '{name}' (kind={kind}) bị thiếu trường `data`.")
+                else:
+                    arr = np.asarray(data, dtype=np.float64)
+                    if n_bars is not None and len(arr) != int(n_bars):
+                        issues.append(f"[OVERLAY_LENGTH_MISMATCH] '{name}' có len={len(arr)} != n_bars={n_bars}.")
+                    elif len(arr) == 0 or bool(np.all(np.isnan(arr))):
+                        issues.append(f"[OVERLAY_ALL_NAN] '{name}' toàn NaN hoặc rỗng — không thể hiển thị trên chart.")
+            elif kind == "band":
+                hi, lo = ov.get("data_hi"), ov.get("data_lo")
+                if hi is None or lo is None:
+                    issues.append(f"[OVERLAY_MISSING_DATA] '{name}' (kind=band) cần đủ `data_hi` và `data_lo`.")
+                else:
+                    ahi, alo = np.asarray(hi, dtype=np.float64), np.asarray(lo, dtype=np.float64)
+                    if n_bars is not None and (len(ahi) != int(n_bars) or len(alo) != int(n_bars)):
+                        issues.append(f"[OVERLAY_LENGTH_MISMATCH] '{name}' band có len=({len(ahi)},{len(alo)}) != n_bars={n_bars}.")
+            elif kind == "hline":
+                if ov.get("y") is None and ov.get("data") is None:
+                    issues.append(f"[OVERLAY_MISSING_DATA] '{name}' (kind=hline) cần `y` hoặc `data`.")
+            elif kind in ("box", "zone"):
+                if not ov.get("zones") and ov.get("y0") is None:
+                    issues.append(f"[OVERLAY_MISSING_DATA] '{name}' (kind={kind}) cần danh sách `zones` hoặc (`x0`,`x1`,`y0`,`y1`).")
+
+    passed = (len(issues) == 0)
+    if not passed:
+        li_html = "".join(f"<li style='margin:3px 0;'>{it}</li>" for it in issues)
+        try:
+            display(HTML(
+                f"<div style='margin:8px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+                f"border-radius:6px;color:#ffa198;font-size:12.5px;'>"
+                f"<b style='color:#f85149;'>⛔ VALIDATOR OVERLAY GUARD — CHẶN {stage_name} ({len(issues)} lỗi):</b>"
+                f"<ul style='margin:6px 0 0 18px;padding:0;'>{li_html}</ul>"
+                f"</div>"
+            ))
+        except Exception:
+            pass
+        if strict:
+            raise RuntimeError(
+                f"⛔ [VALIDATOR OVERLAY GUARD] Chặn {stage_name} vì thiếu/sai minh họa biểu đồ:\n"
+                + "\n".join(f"  - {it}" for it in issues)
+            )
+    return passed, issues, norm
+
+
 def enable_changelog_guard(
-    stage_pattern: str = r"^\s*#@title\s+Stage\s+\d+",
+    stage_pattern: str = r"^\s*#@title\s+Stage\s+(\d+)",
     required_call: str = "append_stage_changelog",
     strict: bool = False,
     enable_static_guard: bool = True,
+    allow_no_overlays: bool = False,
 ) -> None:
     """
     Chốt bảo vệ toàn cục kích hoạt từ Stage 1 (IPython pre_run_cell + post_run_cell):
-    - pre_run_cell: Quét tĩnh AST chặn hardcode `assert len(...) == <số>`, sai tên notebook,
-      Look-Ahead `side='right'`, và lỗi đơn vị Pandas ms trước khi cell kịp chạy.
+    - `allow_no_overlays` (mặc định False): CHỈ được cấu hình tại Stage 1.
+    - pre_run_cell:
+        1) Quét tĩnh AST chặn hardcode `assert len(...) == <số>`, sai tên notebook,
+           Look-Ahead `side='right'`, lỗi Pandas ms, và cấm override `ALLOW_NO_OVERLAYS`.
+        2) Nếu là cell Stage 6 Release (`run_stage6_standard` / `run_stage6_release`),
+           kiểm tra `CHART_OVERLAYS` ngay trước khi chạy để không tốn thời gian vẽ ảnh trống.
     - post_run_cell: Kiểm tra mọi cell `#@title Stage <số>` phải gọi `append_stage_changelog`
       (hoặc `run_stage6_standard` / `# skip append_stage_changelog`).
     """
-    global _CHANGELOG_GUARD_REGISTERED
+    global _CHANGELOG_GUARD_REGISTERED, _ALLOW_NO_OVERLAYS
+    _ALLOW_NO_OVERLAYS = bool(allow_no_overlays)
+
     ip = get_ipython()
-    if ip is None or _CHANGELOG_GUARD_REGISTERED:
+    if ip is None:
+        return
+    if _CHANGELOG_GUARD_REGISTERED:
+        print(f"✅ Stage 1 Guards cập nhật cấu hình (ALLOW_NO_OVERLAYS={_ALLOW_NO_OVERLAYS}).")
         return
 
     stage_re = re.compile(stage_pattern, re.IGNORECASE | re.MULTILINE)
@@ -154,10 +299,12 @@ def enable_changelog_guard(
         if not enable_static_guard:
             return
         code = (getattr(info, "raw_cell", "") or "")
-        if not stage_re.search(code):
+        m_stg = stage_re.search(code)
+        if not m_stg:
             return
+        stg_num = int(m_stg.group(1)) if m_stg.lastindex else None
         proj_nb = ip.user_ns.get("PROJECT_NOTEBOOK")
-        issues = scan_cell_antipatterns(code, project_notebook=proj_nb)
+        issues = scan_cell_antipatterns(code, project_notebook=proj_nb, stage_num=stg_num)
         if issues:
             li_html = "".join(f"<li style='margin:3px 0;'>{it}</li>" for it in issues)
             display(HTML(
@@ -172,6 +319,11 @@ def enable_changelog_guard(
                     "⛔ [STAGE 1 STATIC GUARD] Chặn chạy cell vì phát hiện lỗi hardcode/logic:\n"
                     + "\n".join(f"  - {it}" for it in issues)
                 )
+
+        # Kiểm tra CHART_OVERLAYS ngay trước khi chạy Stage 6 Release
+        if stg_num == 6 and ("run_stage6_standard" in code or "run_stage6_release" in code):
+            if "series_dict=" not in code and "chart_overlays=" not in code:
+                validate_chart_overlays(ip.user_ns, strict=strict, stage_name="Stage 6 Release")
 
     def _post_check_cell(result):
         code = (getattr(result.info, "raw_cell", "") or "")
@@ -198,7 +350,7 @@ def enable_changelog_guard(
     ip.events.register("pre_run_cell", _pre_check_cell)
     ip.events.register("post_run_cell", _post_check_cell)
     _CHANGELOG_GUARD_REGISTERED = True
-    print("✅ Stage 1 Guards đã bật: AST Static Guard (chặn hardcode/Look-Ahead) + Changelog Guard.")
+    print(f"✅ Stage 1 Guards đã bật: AST Static Guard + Overlay Guard (ALLOW_NO_OVERLAYS={_ALLOW_NO_OVERLAYS}) + Changelog Guard.")
 
 
 enable_stage1_guards = enable_changelog_guard

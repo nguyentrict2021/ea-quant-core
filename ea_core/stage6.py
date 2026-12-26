@@ -89,28 +89,88 @@ def _group_stats_table(df_in: pd.DataFrame, col: str) -> pd.DataFrame:
 def _default_overlays(ctx: dict, row: pd.Series, s_i: int, e_i: int) -> List[dict]:
     out = []
     xs = np.arange(s_i, e_i + 1)
+    n_bars = ctx["n_bars"]
+    palette = ["#ffd740", "#00e5ff", "#00e676", "#ff9800", "#ff5252", "#ce93d8"]
+
+    chart_ovs = ctx.get("chart_overlays") or []
+    if chart_ovs:
+        for i, ov in enumerate(chart_ovs):
+            name = str(ov.get("name", f"Ind_{i+1}"))
+            kind = str(ov.get("kind", "line")).lower()
+            panel = str(ov.get("panel", "main")).lower()
+            color = ov.get("color", palette[i % len(palette)])
+            if kind in ("line", "bar"):
+                arr = ov.get("data")
+                if arr is not None and len(arr) == n_bars:
+                    out.append({
+                        "kind": kind, "panel": panel, "x": xs,
+                        "y": np.asarray(arr, dtype=np.float64)[s_i:e_i + 1],
+                        "color": color, "lw": float(ov.get("lw", ov.get("width", 1.3))),
+                        "style": ov.get("style", "-"), "alpha": float(ov.get("alpha", 0.55 if kind == "bar" else 0.95)),
+                        "label": ov.get("label", name),
+                    })
+            elif kind == "band":
+                hi, lo = ov.get("data_hi"), ov.get("data_lo")
+                if hi is not None and lo is not None and len(hi) == n_bars and len(lo) == n_bars:
+                    out.append({
+                        "kind": "band", "panel": panel, "x": xs,
+                        "y_hi": np.asarray(hi, dtype=np.float64)[s_i:e_i + 1],
+                        "y_lo": np.asarray(lo, dtype=np.float64)[s_i:e_i + 1],
+                        "color": color, "alpha": float(ov.get("alpha", 0.14)),
+                        "label": ov.get("label", name),
+                    })
+            elif kind == "hline":
+                yv = ov.get("y")
+                if yv is None and ov.get("data") is not None and len(ov["data"]) == n_bars:
+                    ei = int(row["Open_Bar"])
+                    yv = float(ov["data"][ei])
+                if yv is not None and not np.isnan(float(yv)):
+                    out.append({
+                        "kind": "hline", "panel": panel, "y": float(yv),
+                        "x0": ov.get("x0", s_i), "x1": ov.get("x1", e_i),
+                        "color": color, "style": ov.get("style", "--"),
+                        "lw": float(ov.get("lw", 1.0)), "label": ov.get("label", name),
+                    })
+            elif kind in ("box", "zone"):
+                zones = ov.get("zones")
+                if not zones and ov.get("y0") is not None:
+                    zones = [(ov.get("x0", s_i), ov.get("x1", e_i), ov["y0"], ov["y1"])]
+                for zi, z in enumerate(zones or []):
+                    if isinstance(z, dict):
+                        zx0, zx1, zy0, zy1 = z.get("x0", s_i), z.get("x1", e_i), z["y0"], z["y1"]
+                    else:
+                        zx0, zx1, zy0, zy1 = z[0], z[1], z[2], z[3]
+                    if zx1 >= s_i and zx0 <= e_i:
+                        out.append({
+                            "kind": "box", "panel": panel,
+                            "x0": max(s_i, zx0), "x1": min(e_i, zx1),
+                            "y0": min(zy0, zy1), "y1": max(zy0, zy1),
+                            "facecolor": ov.get("facecolor", color),
+                            "edgecolor": ov.get("edgecolor", color),
+                            "alpha": float(ov.get("alpha", 0.18)),
+                            "label": ov.get("label", name) if zi == 0 else None,
+                        })
+        return out
+
     styles = ctx.get("series_styles") or []
     series_dict = ctx.get("series_dict") or {}
     if styles:
         for st in styles:
             k = st.get("key")
             arr = series_dict.get(k)
-            if arr is not None and len(arr) == ctx["n_bars"]:
+            if arr is not None and len(arr) == n_bars:
                 out.append({
-                    "kind": "line",
-                    "x": xs,
+                    "kind": "line", "panel": "main", "x": xs,
                     "y": arr[s_i:e_i + 1],
                     "color": st.get("color", "#00e5ff"),
                     "lw": float(st.get("width", 1.2)),
                     "label": st.get("label", k),
                 })
     else:
-        palette = ["#00e676", "#ffd740", "#ff9800", "#00e5ff", "#ff5252"]
         for i, (k, arr) in enumerate(series_dict.items()):
-            if arr is not None and len(arr) == ctx["n_bars"]:
+            if arr is not None and len(arr) == n_bars:
                 out.append({
-                    "kind": "line",
-                    "x": xs,
+                    "kind": "line", "panel": "main", "x": xs,
                     "y": arr[s_i:e_i + 1],
                     "color": palette[i % len(palette)],
                     "lw": 1.2,
@@ -127,6 +187,63 @@ def _default_trade_cards(ctx: dict, row: pd.Series, metrics: dict):
     c2 = [f"Risk: ${float(row['Risk_USD']):.2f} | Lot: {lots:.2f}", f"Streak trc: {int(row['Streak_Before'])}/{metrics['bt_max_streak']}"]
     c3 = [f"Exit: {row['Reason']} @ {cp:.2f}", f"PnL: {float(row['PnL']):+.2f} USD ({float(row['R_Mult']):+.2f}R)"]
     return c1, c2, c3
+
+
+def _draw_overlay_list(target_ax, ov_list: List[dict], s_i: int, e_i: int):
+    has_label = False
+    for ov in ov_list:
+        kind = ov.get("kind", "line")
+        lbl = ov.get("label")
+        if lbl:
+            has_label = True
+        if kind == "line":
+            target_ax.plot(
+                ov["x"], ov["y"],
+                color=ov.get("color", "#00e5ff"),
+                ls=ov.get("style", "-"),
+                lw=ov.get("lw", 1.2),
+                alpha=ov.get("alpha", 0.95),
+                label=lbl,
+            )
+        elif kind == "bar":
+            target_ax.bar(
+                ov["x"], ov["y"],
+                width=0.72,
+                color=ov.get("color", "#58a6ff"),
+                alpha=ov.get("alpha", 0.45),
+                label=lbl,
+            )
+        elif kind == "band":
+            target_ax.fill_between(
+                ov["x"], ov["y_lo"], ov["y_hi"],
+                color=ov.get("color", "#00e5ff"),
+                alpha=ov.get("alpha", 0.14),
+                label=lbl,
+            )
+        elif kind == "hline":
+            target_ax.hlines(
+                ov["y"], ov.get("x0", s_i), ov.get("x1", e_i),
+                color=ov.get("color", "#ffd740"),
+                ls=ov.get("style", "--"),
+                lw=ov.get("lw", 1.0),
+                label=lbl,
+            )
+        elif kind == "box":
+            target_ax.add_patch(Rectangle(
+                (ov["x0"], ov["y0"]),
+                max(1, ov["x1"] - ov["x0"]),
+                abs(ov["y1"] - ov["y0"]),
+                facecolor=ov.get("facecolor", "#ba68c8"),
+                edgecolor=ov.get("edgecolor", "#ce93d8"),
+                alpha=ov.get("alpha", 0.18),
+                lw=1.0,
+                label=lbl,
+            ))
+    if has_label:
+        target_ax.legend(
+            loc="upper left", fontsize=7.5, ncol=4, framealpha=0.65,
+            facecolor="#161b22", edgecolor="#30363d", labelcolor="#e6edf3",
+        )
 
 
 def _render_trade_qa_chart(
@@ -155,10 +272,24 @@ def _render_trade_qa_chart(
     xs = np.arange(s_i, e_i + 1)
     o_w, h_w, l_w, c_w = bo[s_i:e_i + 1], bh[s_i:e_i + 1], bl[s_i:e_i + 1], bc[s_i:e_i + 1]
 
-    fig = plt.figure(figsize=(13.0, 7.6), facecolor="#0d1117")
-    gs = fig.add_gridspec(2, 1, height_ratios=[3.6, 1.15], hspace=0.18, left=0.055, right=0.975, top=0.915, bottom=0.03)
-    ax = fig.add_subplot(gs[0])
-    ax_c = fig.add_subplot(gs[1])
+    all_ovs = overlays_fn(ctx, row, s_i, e_i) or []
+    main_ovs = [o for o in all_ovs if str(o.get("panel", "main")).lower() != "sub"]
+    sub_ovs = [o for o in all_ovs if str(o.get("panel", "main")).lower() == "sub"]
+    has_sub = len(sub_ovs) > 0
+
+    fig = plt.figure(figsize=(13.0, 8.6 if has_sub else 7.6), facecolor="#0d1117")
+    if has_sub:
+        gs = fig.add_gridspec(3, 1, height_ratios=[3.2, 1.05, 1.10], hspace=0.14, left=0.055, right=0.975, top=0.92, bottom=0.03)
+        ax = fig.add_subplot(gs[0])
+        ax_sub = fig.add_subplot(gs[1], sharex=ax)
+        ax_c = fig.add_subplot(gs[2])
+        ax_sub.set_facecolor("#0d1117")
+    else:
+        gs = fig.add_gridspec(2, 1, height_ratios=[3.6, 1.15], hspace=0.18, left=0.055, right=0.975, top=0.915, bottom=0.03)
+        ax = fig.add_subplot(gs[0])
+        ax_sub = None
+        ax_c = fig.add_subplot(gs[1])
+
     ax.set_facecolor("#0d1117")
     ax_c.set_facecolor("#0d1117")
     ax_c.axis("off")
@@ -170,23 +301,7 @@ def _render_trade_qa_chart(
     ax.vlines(xs[~bull], l_w[~bull], h_w[~bull], color="#ef5350", lw=body_lw * 0.35)
     ax.vlines(xs[~bull], c_w[~bull], np.maximum(o_w[~bull], c_w[~bull] + 0.02), color="#ef5350", lw=body_lw)
 
-    for ov in (overlays_fn(ctx, row, s_i, e_i) or []):
-        kind = ov.get("kind", "line")
-        if kind == "line":
-            ax.plot(ov["x"], ov["y"], color=ov.get("color", "#00e5ff"), ls=ov.get("style", "-"), lw=ov.get("lw", 1.2), label=ov.get("label"))
-        elif kind == "hline":
-            ax.hlines(ov["y"], ov.get("x0", s_i), ov.get("x1", e_i), color=ov.get("color", "#ffd740"), ls=ov.get("style", "--"), lw=ov.get("lw", 1.0), label=ov.get("label"))
-        elif kind == "box":
-            ax.add_patch(Rectangle(
-                (ov["x0"], ov["y0"]),
-                max(1, ov["x1"] - ov["x0"]),
-                abs(ov["y1"] - ov["y0"]),
-                facecolor=ov.get("facecolor", "#ba68c8"),
-                edgecolor=ov.get("edgecolor", "#ce93d8"),
-                alpha=ov.get("alpha", 0.18),
-                lw=1.0,
-                label=ov.get("label"),
-            ))
+    _draw_overlay_list(ax, main_ovs, s_i, e_i)
 
     if sl > 0:
         ax.fill_between([ei, max(ei + 1, xi)], ep, sl, color="#ff5252", alpha=0.16)
@@ -194,8 +309,23 @@ def _render_trade_qa_chart(
         ax.fill_between([ei, max(ei + 1, xi)], ep, tp, color="#00e676", alpha=0.12)
     ax.scatter([ei], [ep], marker="^" if is_buy else "v", s=95, color="#00e5ff", zorder=6)
     ax.scatter([xi], [cp], marker="X", s=95, color="#00e676" if is_win else "#ff5252", zorder=6)
-    ax.set_xticks(np.linspace(s_i, e_i, min(9, e_i - s_i + 1), dtype=int))
-    ax.set_xticklabels([bt_dt[p].strftime("%Y-%m-%d\n%H:%M") for p in ax.get_xticks()], fontsize=7.5, color="#c9d1d9")
+
+    xticks = np.linspace(s_i, e_i, min(9, e_i - s_i + 1), dtype=int)
+    xtick_lbls = [bt_dt[p].strftime("%Y-%m-%d\n%H:%M") for p in xticks]
+
+    if ax_sub is not None:
+        _draw_overlay_list(ax_sub, sub_ovs, s_i, e_i)
+        ax_sub.axvline(ei, color="#00e5ff", ls=":", lw=0.9, alpha=0.7)
+        ax_sub.axvline(xi, color="#00e676" if is_win else "#ff5252", ls=":", lw=0.9, alpha=0.7)
+        ax_sub.set_xticks(xticks)
+        ax_sub.set_xticklabels(xtick_lbls, fontsize=7.5, color="#c9d1d9")
+        ax_sub.tick_params(colors="#c9d1d9", labelsize=8)
+        ax_sub.grid(color="#30363d", alpha=0.35)
+        plt.setp(ax.get_xticklabels(), visible=False)
+    else:
+        ax.set_xticks(xticks)
+        ax.set_xticklabels(xtick_lbls, fontsize=7.5, color="#c9d1d9")
+
     ax.tick_params(colors="#c9d1d9", labelsize=8)
     ax.grid(color="#30363d", alpha=0.35)
     fig.suptitle(
@@ -255,9 +385,13 @@ def run_stage6_release(
     drive_root_folder: str = "EA_Reports",
     tv_max_bars: int = 80_000,
     log_registry: bool = True,
+    chart_overlays: Any = None,
+    strict_overlays: bool = True,
 ) -> Dict[str, Any]:
     """Chạy trọn gói Stage 6 chuẩn hóa cho mọi chiến lược trong ea-quant-core."""
     assert colab_trades_df is not None and len(colab_trades_df) > 0, "[STAGE6] colab_trades_df rỗng!"
+    from . import validator as _val
+
     t_start = time.time()
     ext_dict = dict(ext_dict or {})
     series_dict = {k: np.asarray(v, dtype=np.float64) for k, v in (series_dict or {}).items() if v is not None}
@@ -269,6 +403,21 @@ def run_stage6_release(
     bt = np.asarray(bar_t, dtype=np.int64)
     n_bars = len(bc)
     bt_dt = pd.to_datetime(bt, unit="ms").tz_localize(None)
+
+    # Validate open CHART_OVERLAYS contract BEFORE rendering 100 charts
+    _, _, norm_overlays = _val.validate_chart_overlays(
+        chart_overlays=chart_overlays,
+        series_dict=series_dict,
+        n_bars=n_bars,
+        strict=strict_overlays,
+        stage_name="Stage 6 Release",
+    )
+    # Auto-sync main-panel line overlays into series_dict so TradingView HTML chart displays them too
+    for _ov in norm_overlays:
+        if str(_ov.get("panel", "main")).lower() == "main" and str(_ov.get("kind", "line")).lower() == "line":
+            _k = str(_ov.get("name", ""))
+            if _k and _k not in series_dict and _ov.get("data") is not None:
+                series_dict[_k] = np.asarray(_ov["data"], dtype=np.float64)
 
     # 1. Normalize trades & compute metrics
     df = colab_trades_df.copy().reset_index(drop=True)
@@ -368,6 +517,7 @@ def run_stage6_release(
         "bo": bo, "bh": bh, "bl": bl, "bc": bc, "bt": bt, "bt_dt": bt_dt,
         "n_bars": n_bars, "df": df, "lots": lots,
         "series_dict": series_dict,
+        "chart_overlays": norm_overlays,
         "series_styles": replay_meta_obj.get("series_styles") or [],
         "bt_max_streak": bt_max_streak,
         "bt_max_streak_usd": bt_max_streak_usd,
@@ -832,6 +982,7 @@ def run_stage6_standard(
     run_validator: bool = True,
     extra_base_params: Optional[Dict[str, Any]] = None,
     series_dict: Optional[Dict[str, np.ndarray]] = None,
+    chart_overlays: Any = None,
     drive_root_folder: str = "EA_Reports",
 ) -> Dict[str, Any]:
     """
@@ -994,6 +1145,7 @@ def run_stage6_standard(
 
     print(f"✅ Dữ liệu Stage 6: {src_label} ({len(trades_s6)} lệnh) | Tổng PnL: {trades_s6['PnL'].sum():.2f}")
 
+    resolved_overlays = chart_overlays if chart_overlays is not None else ns.get("CHART_OVERLAYS")
     res_s6 = run_stage6_release(
         ea_name=ea_name,
         ea_version=ea_version,
@@ -1012,6 +1164,8 @@ def run_stage6_standard(
         sess_start_min=int(bp.get("sess_start_min", 65)),
         sess_end_min=int(bp.get("sess_end_min", 1435)),
         series_dict=series_dict,
+        chart_overlays=resolved_overlays,
+        strict_overlays=bool(ns.get("STRICT_GUARD", True)),
         mc_stats=(ns.get("mc_stats") or None),
         base_params=bp,
         pre_entry_bars=60,
