@@ -30,6 +30,7 @@ DEFAULT_EXPERIMENTS_CSV_DRIVE = "/content/drive/MyDrive/EA_Reports/EA_Quant_Expe
 DEFAULT_EXPERIMENTS_CSV_LOCAL = "/content/EA_Quant_Experiments.csv"
 
 _CHANGELOG_GUARD_REGISTERED = False
+_LAST_STAGE2_AUDIT: Optional[Dict[str, Any]] = None
 
 
 def _get_master_csv_path(ns: Optional[dict] = None) -> str:
@@ -139,6 +140,15 @@ _VALIDATOR_FIX_DOCS: Dict[str, str] = {
         "    colab_trades_df, b_ms, b_open, b_high, b_low, b_close,\n"
         "    buy_rules=buy_rules_map, sell_rules=sell_rules_map, chart_overlays=CHART_OVERLAYS,\n"
         ")"
+    ),
+    "MISSING_STAGE2_LOGIC_AUDIT": (
+        "# BẮT BUỘC gọi val.audit_stage2_trades(...) trong Stage 2 để kiểm chứng 100% lệnh + hiển thị cột Audit & 🔍 Xem Chart:\n"
+        "stage2_audit = val.audit_stage2_trades(\n"
+        "    colab_trades_df, b_ms, b_open, b_high, b_low, b_close,\n"
+        "    buy_rules=buy_rules_map, sell_rules=sell_rules_map,\n"
+        "    chart_overlays=CHART_OVERLAYS, max_sample_charts=6, strict=True,\n"
+        ")\n"
+        "# Và nối stage2_audit['html'] vào result_table_html khi gọi eui.append_stage_changelog(...)"
     ),
 }
 
@@ -287,6 +297,15 @@ def scan_cell_antipatterns(
                                         f"[STAGE2_HARDCODED_COND_STR] Dòng {node.lineno}: Không được gán cứng "
                                         f"`parse_cond(\"{arg0.value}\")` — hãy truyền biến `#@param` (vd `parse_cond(EMA_BUY_COND)`)."
                                     )
+
+    # 6B. Stage 2 Logic Audit & Visual QA Guard (bắt buộc gọi audit_stage2_trades có cột Audit + Xem Chart)
+    if stage_num == 2 and "# skip stage2_audit" not in raw_cell:
+        has_sim_or_sig = ("simulate_bar_signals" in raw_cell) or ("bar_sig" in raw_cell)
+        if has_sim_or_sig and ("audit_stage2_trades" not in raw_cell):
+            issues.append(
+                "[MISSING_STAGE2_LOGIC_AUDIT] Stage 2 bắt buộc phải gọi `val.audit_stage2_trades(...)` "
+                "để kiểm chứng 100% lệnh khớp logic chiến lược gốc và hiển thị bảng Audit + cột `🔍 Xem Chart`!"
+            )
 
     # 7. Undefined Stage 1 directory variable check (tránh NameError kiểu REPORTS_DIR / SETS_DIR)
     if tree is not None and isinstance(known_ns, dict) and stage_num is not None and stage_num != 1:
@@ -498,6 +517,29 @@ def verify_changelog_written(
     return True, w_path
 
 
+def verify_stage2_audit_ran(
+    last_audit: Optional[dict],
+    ref_ts: float,
+) -> Tuple[bool, str]:
+    """
+    Xác minh THỰC TẾ cell Stage 2 vừa chạy đã gọi `val.audit_stage2_trades(...)`
+    kèm sinh ảnh Chart mẫu (cột Audit + 🔍 Xem Chart).
+    """
+    if not isinstance(last_audit, dict) or float(last_audit.get("ts", 0.0)) < float(ref_ts):
+        return False, (
+            "[MISSING_STAGE2_LOGIC_AUDIT] Stage 2 chưa thực thi `val.audit_stage2_trades(...)` trong lần chạy này! "
+            "Bắt buộc phải chạy Audit 100% lệnh + hiển thị bảng Audit & cột `🔍 Xem Chart`."
+        )
+    n_total = int(last_audit.get("n_total", 0))
+    n_charts = int(last_audit.get("n_charts", 0))
+    if n_total > 0 and n_charts <= 0:
+        return False, (
+            "[STAGE2_AUDIT_NO_CHARTS] Stage 2 đã gọi `audit_stage2_trades` nhưng không sinh được ảnh Chart mẫu nào "
+            "(`max_sample_charts=0` hoặc lỗi vẽ chart). Bắt buộc đặt `max_sample_charts >= 4` để có cột `🔍 Xem Chart`!"
+        )
+    return True, f"PASS ({n_total} trades audited, {n_charts} sample charts)"
+
+
 def enable_changelog_guard(
     stage_pattern: str = r"^\s*#\s*@title\b.*?\bStage\s+(\d+)",
     required_call: str = "append_stage_changelog",
@@ -591,9 +633,31 @@ def enable_changelog_guard(
         m_stg = stage_re.search(code)
         if not m_stg:
             return
+        stg_num = int(m_stg.group(1)) if m_stg.lastindex else None
+
+        # 1) Runtime Stage 2 Logic Audit Guard (bắt buộc chạy audit_stage2_trades có cột Audit & Chart)
+        if (
+            stg_num == 2
+            and ("simulate_bar_signals" in code or "bar_sig" in code)
+            and "# skip stage2_audit" not in code
+        ):
+            ok_aud, det_aud = verify_stage2_audit_ran(_LAST_STAGE2_AUDIT, ref_ts=cell_clock["start_ts"])
+            if not ok_aud:
+                doc_aud = _VALIDATOR_FIX_DOCS["MISSING_STAGE2_LOGIC_AUDIT"]
+                msg_aud = f"⛔ [VALIDATOR STAGE 2 AUDIT GUARD] {det_aud}\n\n📖 HƯỚNG DẪN SỬA NHANH:\n{doc_aud}"
+                display(HTML(
+                    f"<div style='margin:10px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+                    f"border-radius:6px;color:#ffa198;font-size:12.5px;font-family:Segoe UI,Arial,sans-serif;'>"
+                    f"<b style='color:#f85149;'>⛔ STAGE 2 THIẾU LOGIC AUDIT & CỘT CHART</b><br>"
+                    f"{det_aud.replace(chr(10), '<br>')}"
+                    f"{_validator_doc_html(doc_aud)}"
+                    f"</div>"
+                ))
+                if strict:
+                    raise RuntimeError(msg_aud)
+
         if "# skip append_stage_changelog" in code:
             return
-        stg_num = int(m_stg.group(1)) if m_stg.lastindex else None
 
         from . import ui as _eui
         last_w = getattr(_eui, "_LAST_CHANGELOG_WRITE", None)
@@ -628,7 +692,7 @@ def enable_changelog_guard(
     _swap_note = f" (hot-swapped {_removed} old hooks)" if _removed else ""
     print(
         f"✅ Stage 1 Guards đã bật{_swap_note}: AST Static Guard + Overlay Guard (ALLOW_NO_OVERLAYS={_ALLOW_NO_OVERLAYS}) "
-        f"+ Stage 2 Modular Guard (ALLOW_HARDCODED_STAGE2={_ALLOW_HARDCODED_STAGE2}) + Runtime Changelog Guard (Stage 1→6)."
+        f"+ Stage 2 Modular & Logic Audit Guard (ALLOW_HARDCODED_STAGE2={_ALLOW_HARDCODED_STAGE2}) + Runtime Changelog Guard (Stage 1→6)."
     )
 
 
@@ -1497,7 +1561,7 @@ def run_gemini_vision_qa(
     strategy_desc: str,
     *,
     api_key: Optional[str] = None,
-    model: str = "gemini-2.5-flash",
+    model: str = "gemini-3.5-flash-lite",
     max_images: int = 4,
     timeout_sec: int = 45,
 ) -> Dict[str, Any]:
@@ -1548,37 +1612,45 @@ def run_gemini_vision_qa(
         parts.append({"inline_data": {"mime_type": "image/png", "data": item["b64"]}})
 
     payload = json.dumps({"contents": [{"parts": parts}]}).encode("utf-8")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
-
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-        cands = body.get("candidates") or []
-        text = ""
-        if cands:
-            p_list = (cands[0].get("content") or {}).get("parts") or []
-            text = "\n".join(str(p.get("text", "")) for p in p_list if p.get("text")).strip()
-        if not text:
-            text = "Gemini không trả về nội dung nhận xét."
-        upper_t = text.upper()
-        status = "FAIL" if "FAIL" in upper_t else ("WARN" if "WARN" in upper_t else "PASS")
-        border_c = "#f85149" if status == "FAIL" else ("#d29922" if status == "WARN" else "#2ea043")
-        title_c = "#f85149" if status == "FAIL" else ("#ffd740" if status == "WARN" else "#3fb950")
-        safe_html = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>")
-        html = (
-            f"<div style='margin:10px 0;padding:12px 14px;background:#0d1117;border:1px solid {border_c};"
-            f"border-radius:8px;color:#e6edf3;font-size:12.5px;line-height:1.55;'>"
-            f"<div style='color:{title_c};font-weight:700;margin-bottom:6px;'>"
-            f"🤖 AI VISION QA ({model} — Google AI Studio Free): {status} ({len(selected)} ảnh mẫu)</div>"
-            f"<div>{safe_html}</div></div>"
-        )
-        return {"status": status, "text": text, "html": html}
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="ignore")[:300]
-        msg = f"⚠️ AI Vision QA HTTP {e.code}: {err_body}"
-    except Exception as e:
-        msg = f"⚠️ AI Vision QA lỗi kết nối: {e}"
+    candidates_models = [model] + [
+        m for m in ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-2.0-flash") if m != model
+    ]
+    msg = ""
+    for mdl in candidates_models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={key}"
+        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            cands = body.get("candidates") or []
+            text = ""
+            if cands:
+                p_list = (cands[0].get("content") or {}).get("parts") or []
+                text = "\n".join(str(p.get("text", "")) for p in p_list if p.get("text")).strip()
+            if not text:
+                text = "Gemini không trả về nội dung nhận xét."
+            upper_t = text.upper()
+            status = "FAIL" if "FAIL" in upper_t else ("WARN" if "WARN" in upper_t else "PASS")
+            border_c = "#f85149" if status == "FAIL" else ("#d29922" if status == "WARN" else "#2ea043")
+            title_c = "#f85149" if status == "FAIL" else ("#ffd740" if status == "WARN" else "#3fb950")
+            safe_html = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>")
+            html = (
+                f"<div style='margin:10px 0;padding:12px 14px;background:#0d1117;border:1px solid {border_c};"
+                f"border-radius:8px;color:#e6edf3;font-size:12.5px;line-height:1.55;'>"
+                f"<div style='color:{title_c};font-weight:700;margin-bottom:6px;'>"
+                f"🤖 AI VISION QA ({mdl} — Google AI Studio Free): {status} ({len(selected)} ảnh mẫu)</div>"
+                f"<div>{safe_html}</div></div>"
+            )
+            return {"status": status, "text": text, "html": html}
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="ignore")[:300]
+            msg = f"⚠️ AI Vision QA HTTP {e.code} ({mdl}): {err_body}"
+            if e.code == 404:
+                continue
+            break
+        except Exception as e:
+            msg = f"⚠️ AI Vision QA lỗi kết nối ({mdl}): {e}"
+            break
 
     html = (
         f"<div style='margin:8px 0;padding:8px 12px;background:#3b2e00;border-left:4px solid #ffd740;"
@@ -1608,7 +1680,7 @@ def audit_stage2_trades(
     strict: bool = True,
     auto_vision_qa: bool = False,
     strategy_desc: str = "",
-    gemini_model: str = "gemini-2.5-flash",
+    gemini_model: str = "gemini-3.5-flash-lite",
     show_html: bool = True,
 ) -> Dict[str, Any]:
     """
@@ -1852,6 +1924,16 @@ def audit_stage2_trades(
             display(HTML(full_html))
         except Exception:
             pass
+
+    global _LAST_STAGE2_AUDIT
+    n_charts_ok = sum(1 for c in chart_items if c.get("b64"))
+    _LAST_STAGE2_AUDIT = {
+        "ts": datetime.now(timezone.utc).timestamp(),
+        "n_total": int(n_total),
+        "n_viol": int(n_viol),
+        "n_charts": int(n_charts_ok),
+        "passed": bool(passed),
+    }
 
     if (not passed) and strict:
         raise RuntimeError(
