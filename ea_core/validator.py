@@ -72,6 +72,97 @@ STAGE1_DIR_CONTRACT_KEYS = (
     "LOG_DIR", "LOGS_DIR", "REPORT_DIR", "REPORTS_DIR", "SET_DIR", "SETS_DIR",
 )
 
+_VALIDATOR_FIX_DOCS: Dict[str, str] = {
+    "HARDCODED_LEN_ASSERT": (
+        "# Thay assert len(df) == 555 bằng đối chiếu động với base_cur:\n"
+        "assert len(trades_s6) == int(base_cur['Trades'])"
+    ),
+    "WRONG_PROJECT_FALLBACK": (
+        "# Dùng tên notebook hiện tại làm default:\n"
+        "PROJECT_NOTEBOOK = globals().get('PROJECT_NOTEBOOK') or eui.get_colab_notebook_name()"
+    ),
+    "LOOKAHEAD_SEARCHSORT": (
+        "# Lấy đúng nến đóng cửa (b-1) kể cả với tick trễ mili-giây:\n"
+        "open_bar = np.searchsorted(bar_t, open_ms, side='right') - 1\n"
+        "sig_bar  = np.maximum(0, open_bar - 1)  # tức side='right' - 2"
+    ),
+    "PANDAS_MS_UNIT_BUG": (
+        "# Ép chuẩn datetime64[ns, UTC] trước khi chia 1_000_000:\n"
+        "open_ms = (pd.to_datetime(df['Open_Time_UTC'], utc=True).astype('datetime64[ns, UTC]').astype('int64') // 1_000_000).to_numpy()"
+    ),
+    "ILLEGAL_ALLOW_": (
+        "# Chỉ đặt ALLOW_NO_OVERLAYS / ALLOW_HARDCODED_STAGE2 trong Stage 1:\n"
+        "val.enable_changelog_guard(strict=STRICT_GUARD, allow_no_overlays=False, allow_hardcoded_stage2=False)"
+    ),
+    "STAGE2_": (
+        "# Chuẩn Stage 2 Modular (ea_core.signals + #@param dropdown):\n"
+        "EMA_BUY_COND = 'ABOVE'  #@param ['OFF', 'ABOVE', 'BELOW', 'CROSS_UP', 'CROSS_DOWN', 'TOUCH_UP', 'TOUCH_DOWN']\n"
+        "buy_ok = sig.eval_cond(b_close, ema_arr, sig.parse_cond(EMA_BUY_COND), low=b_low, high=b_high)"
+    ),
+    "UNDEFINED_STAGE1_DIR_VAR": (
+        "# Chạy lại Stage 1 với init_stage1() để nạp đủ PROJECT_DIR/CONFIG_DIR/REPORTS_DIR/SETS_DIR:\n"
+        "globals().update(colab_io.init_stage1(EA_NAME, symbol=SYMBOL, target_tf=TARGET_TF))"
+    ),
+    "OVERLAY_GUARD": (
+        "# Khai báo CHART_OVERLAYS trong Stage 2 (hỗ trợ main: line/band/hline/zone & sub: bar/line/hline):\n"
+        "CHART_OVERLAYS = [\n"
+        "    {'name': 'VWAP',      'kind': 'line', 'panel': 'main', 'data': vwap_a,    'color': '#ffd740'},\n"
+        "    {'name': 'EMA50',     'kind': 'line', 'panel': 'main', 'data': ema50_a,   'color': '#00e5ff'},\n"
+        "    {'name': 'Volume',    'kind': 'bar',  'panel': 'sub',  'data': b_vol,     'color': '#58a6ff'},\n"
+        "    {'name': 'Vol_SMA20', 'kind': 'line', 'panel': 'sub',  'data': vol_sma_a, 'color': '#ff9800', 'style': '--'},\n"
+        "]"
+    ),
+    "CHANGELOG_GUARD": (
+        "# Gọi ở cuối MỌI cell Stage (kể cả Stage 1) để ghi đúng chuẩn Changelog HTML:\n"
+        "eui.append_stage_changelog(\n"
+        "    project_notebook=PROJECT_NOTEBOOK, stage_num=STAGE_NUM, stage_title=STAGE_TITLE,\n"
+        "    inputs_dict=inputs_meta, result_table_html=table_html, summary_metrics=summary_metrics,\n"
+        ")"
+    ),
+    "STAGE_DATA_GUARD": (
+        "# Dùng ensure_stage_ready ở đầu cell hoặc chạy lại Stage tiên quyết trước:\n"
+        "val.ensure_stage_ready(globals(), stage_name='Stage 4C', run_first='Stage 1 → Stage 2 & 3',\n"
+        "                       required_any=['trades_wide_df', 'colab_trades_df'])"
+    ),
+    "CROSS_TABLE_GUARD": (
+        "# Nếu vừa đổi logic/khoảng ngày khiến Base cũ bị stale, bật FORCE_RESET_BASE = True 1 lần:\n"
+        "base_state, promoted, _ = val.update_base_history(\n"
+        "    project_notebook=PROJECT_NOTEBOOK, candidate_row=best_row, stage_label=STAGE_TITLE,\n"
+        "    baseline_fallback=rows[0], force_reset=True, fingerprint=stage4_fp,\n"
+        ")"
+    ),
+    "STAGE2_AUDIT_GUARD": (
+        "# Kiểm tra lại điều kiện buy_rules/sell_rules và đảm bảo tín hiệu tính trên nến đóng (b-1):\n"
+        "stage2_audit = val.audit_stage2_trades(\n"
+        "    colab_trades_df, b_ms, b_open, b_high, b_low, b_close,\n"
+        "    buy_rules=buy_rules_map, sell_rules=sell_rules_map, chart_overlays=CHART_OVERLAYS,\n"
+        ")"
+    ),
+}
+
+
+def _validator_doc_html(doc_text: str) -> str:
+    safe = doc_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return (
+        f"<div style='margin-top:8px;padding:8px 10px;background:#0d1117;"
+        f"border-left:3px solid #58a6ff;border-radius:4px;'>"
+        f"<div style='color:#58a6ff;font-weight:700;font-size:11.5px;margin-bottom:4px;'>"
+        f"📖 HƯỚNG DẪN SỬA NHANH / QUY CÁCH GỌI ĐÚNG (DOC):</div>"
+        f"<pre style='margin:0;color:#e6edf3;font-size:11.5px;white-space:pre-wrap;'>{safe}</pre>"
+        f"</div>"
+    )
+
+
+def _pick_static_fix_docs(issues: List[str]) -> str:
+    snippets: List[str] = []
+    seen = set()
+    for it in issues:
+        for prefix, doc in _VALIDATOR_FIX_DOCS.items():
+            if prefix in it and prefix not in seen:
+                seen.add(prefix)
+                snippets.append(doc)
+    return "\n\n".join(snippets) if snippets else _VALIDATOR_FIX_DOCS["STAGE2_"]
+
 
 def scan_cell_antipatterns(
     raw_cell: str,
@@ -323,12 +414,14 @@ def validate_chart_overlays(
     passed = (len(issues) == 0)
     if not passed:
         li_html = "".join(f"<li style='margin:3px 0;'>{it}</li>" for it in issues)
+        doc_txt = _VALIDATOR_FIX_DOCS["OVERLAY_GUARD"]
         try:
             display(HTML(
                 f"<div style='margin:8px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
                 f"border-radius:6px;color:#ffa198;font-size:12.5px;'>"
                 f"<b style='color:#f85149;'>⛔ VALIDATOR OVERLAY GUARD — CHẶN {stage_name} ({len(issues)} lỗi):</b>"
                 f"<ul style='margin:6px 0 0 18px;padding:0;'>{li_html}</ul>"
+                f"{_validator_doc_html(doc_txt)}"
                 f"</div>"
             ))
         except Exception:
@@ -337,6 +430,7 @@ def validate_chart_overlays(
             raise RuntimeError(
                 f"⛔ [VALIDATOR OVERLAY GUARD] Chặn {stage_name} vì thiếu/sai minh họa biểu đồ:\n"
                 + "\n".join(f"  - {it}" for it in issues)
+                + f"\n\n📖 HƯỚNG DẪN SỬA NHANH:\n{doc_txt}"
             )
     return passed, issues, norm
 
@@ -439,18 +533,21 @@ def enable_changelog_guard(
         proj_nb = ip.user_ns.get("PROJECT_NOTEBOOK")
         issues = scan_cell_antipatterns(code, project_notebook=proj_nb, stage_num=stg_num, known_ns=ip.user_ns)
         if issues:
+            doc_txt = _pick_static_fix_docs(issues)
             li_html = "".join(f"<li style='margin:3px 0;'>{it}</li>" for it in issues)
             display(HTML(
                 f"<div style='margin:8px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
                 f"border-radius:6px;color:#ffa198;font-size:12.5px;'>"
                 f"<b style='color:#f85149;'>🛡️ STAGE 1 STATIC GUARD PHÁT HIỆN {len(issues)} LỖI CODE TRƯỚC KHI CHẠY:</b>"
                 f"<ul style='margin:6px 0 0 18px;padding:0;'>{li_html}</ul>"
+                f"{_validator_doc_html(doc_txt)}"
                 f"</div>"
             ))
             if strict:
                 raise RuntimeError(
                     "⛔ [STAGE 1 STATIC GUARD] Chặn chạy cell vì phát hiện lỗi hardcode/logic:\n"
                     + "\n".join(f"  - {it}" for it in issues)
+                    + f"\n\n📖 HƯỚNG DẪN SỬA NHANH:\n{doc_txt}"
                 )
 
         # Kiểm tra CHART_OVERLAYS ngay trước khi chạy Stage 6 Release
@@ -479,12 +576,14 @@ def enable_changelog_guard(
             project_notebook=proj_nb,
         )
         if not ok:
-            msg = f"⛔ [VALIDATOR CHANGELOG GUARD] {detail}"
+            doc_txt = _VALIDATOR_FIX_DOCS["CHANGELOG_GUARD"]
+            msg = f"⛔ [VALIDATOR CHANGELOG GUARD] {detail}\n\n📖 HƯỚNG DẪN SỬA NHANH:\n{doc_txt}"
             display(HTML(
                 f"<div style='margin:10px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
                 f"border-radius:6px;color:#ffa198;font-size:12.5px;font-family:Segoe UI,Arial,sans-serif;'>"
                 f"<b style='color:#f85149;'>⛔ THIẾU GHI CHANGELOG HTML (Stage {stg_num})</b><br>"
                 f"{detail.replace(chr(10), '<br>')}"
+                f"{_validator_doc_html(doc_txt)}"
                 f"</div>"
             ))
             if strict:
@@ -543,9 +642,10 @@ def require_stage_data(
         missing_parts.append(" hoặc ".join(req_any))
 
     if missing_parts:
+        doc_txt = _VALIDATOR_FIX_DOCS["STAGE_DATA_GUARD"]
         msg = (
             f"[{stage_name}] Không tìm thấy dữ liệu bắt buộc: {' | '.join(missing_parts)}. "
-            f"Hãy chạy lại {run_first} trước!"
+            f"Hãy chạy lại {run_first} trước!\n\n📖 HƯỚNG DẪN SỬA NHANH:\n{doc_txt}"
         )
         try:
             display(HTML(
@@ -554,6 +654,7 @@ def require_stage_data(
                 f"<b style='color:#f85149;'>⛔ THIẾU STAGE TIÊN QUYẾT — {stage_name}</b><br>"
                 f"Thiếu biến: <code>{' | '.join(missing_parts)}</code><br>"
                 f"👉 Vui lòng chạy lại <b style='color:#ffd740;'>{run_first}</b> trước rồi chạy lại cell này."
+                f"{_validator_doc_html(doc_txt)}"
                 f"</div>"
             ))
         except Exception:
@@ -846,12 +947,14 @@ def assert_cross_table_consistency(
             f"</div>"
         )
     else:
+        doc_txt = _VALIDATOR_FIX_DOCS["CROSS_TABLE_GUARD"]
         li_html = "".join(f"<li style='margin:3px 0;'>{it}</li>" for it in issues)
         badge_html = (
             f"<div style='margin:8px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
             f"border-radius:6px;color:#ffa198;font-size:12.5px;'>"
             f"<b style='color:#f85149;'>⛔ VALIDATOR CROSS-TABLE CONSISTENCY: FAIL ({len(issues)} lỗi — {stage_label})</b>"
             f"<ul style='margin:6px 0 0 18px;padding:0;'>{li_html}</ul>"
+            f"{_validator_doc_html(doc_txt)}"
             f"</div>"
         )
         if strict:
@@ -862,6 +965,7 @@ def assert_cross_table_consistency(
             raise RuntimeError(
                 f"⛔ VALIDATOR BLOCKED STAGE PASS ({stage_label}) — phát hiện {len(issues)} lỗi lệch số liệu giữa các bảng:\n"
                 + "\n".join(f"  - {it}" for it in issues)
+                + f"\n\n📖 HƯỚNG DẪN SỬA NHANH:\n{doc_txt}"
             )
 
     return passed, issues, badge_html
@@ -1686,12 +1790,14 @@ def audit_stage2_trades(
             f"</div>"
         )
     else:
+        doc_s2 = _VALIDATOR_FIX_DOCS["STAGE2_AUDIT_GUARD"]
         top_v = "".join(f"<li>Trade #{v['Trade_No']} ({v['Open_Time']} {v['Type']}): {v['Issues']}</li>" for v in violations[:8])
         badge_html = (
             f"<div style='margin:8px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
             f"border-radius:6px;color:#ffa198;font-size:12.5px;'>"
             f"<b style='color:#f85149;'>⛔ STAGE 2 LOGIC AUDIT: FAIL — Phát hiện {n_viol}/{n_total} lệnh sai logic chiến lược!</b>"
-            f"<ul style='margin:6px 0 0 18px;'>{top_v}</ul></div>"
+            f"<ul style='margin:6px 0 0 18px;'>{top_v}</ul>"
+            f"{_validator_doc_html(doc_s2)}</div>"
         )
 
     qa_table_html = (

@@ -134,6 +134,164 @@ function eaSortTable(tblId, colIdx) {
 """
 
 
+# ==============================================================================
+# CHUẨN ĐỒNG BỘ TITLE CỘT & UI SCHEMA VALIDATOR (dùng chung mọi project)
+# ==============================================================================
+STANDARD_TRADES_COLUMNS = [
+    "#", "Open_Time", "Close_Time", "Type", "Lot",
+    "Entry", "SL", "TP", "Exit", "PnL_USD", "Reason",
+]
+STANDARD_TRADES_REQUIRED = ["Open_Time", "Type", "Entry", "SL", "TP", "Exit", "PnL_USD", "Reason"]
+TRADES_COL_ALIASES = {
+    "Trade_No": "#", "No": "#", "ID": "#",
+    "Open_Time_UTC": "Open_Time", "Entry_Time": "Open_Time", "OpenTime": "Open_Time",
+    "Close_Time_UTC": "Close_Time", "Exit_Time": "Close_Time", "CloseTime": "Close_Time",
+    "Side": "Type", "Action": "Type", "Dir_Str": "Type",
+    "Volume": "Lot", "Lots": "Lot", "Vol": "Lot",
+    "Open_Price": "Entry", "Entry_Price": "Entry", "OpenPrice": "Entry",
+    "StopLoss": "SL", "SL_Price": "SL", "sl": "SL",
+    "TakeProfit": "TP", "TP_Price": "TP", "tp": "TP",
+    "Close_Price": "Exit", "Exit_Price": "Exit", "ClosePrice": "Exit",
+    "PnL": "PnL_USD", "Profit": "PnL_USD", "Profit_USD": "PnL_USD", "Net_USD": "PnL_USD",
+    "Exit_Reason": "Reason",
+}
+
+STANDARD_SUMMARY_COLUMNS = [
+    "Plan", "TF", "Net_USD", "Max_DD", "RF", "PF", "Trades", "WR_%", "Setting", "Max_Loss_$",
+]
+STANDARD_SUMMARY_REQUIRED = ["Net_USD", "Max_DD", "RF", "PF", "Trades"]
+SUMMARY_COL_ALIASES = {
+    "Strategy": "Plan",
+    "Net_Profit": "Net_USD", "Net_Profit ($)": "Net_USD", "Net": "Net_USD",
+    "Max_DD ($)": "Max_DD", "DD": "Max_DD",
+    "Winrate": "WR_%", "Winrate (%)": "WR_%", "WR": "WR_%",
+    "Max_Loss": "Max_Loss_$", "Largest_Loss": "Max_Loss_$",
+}
+
+_SCHEMA_DOC_SNIPPETS = {
+    "trades": (
+        "# Chuẩn bảng Danh sách lệnh (11 cột chuẩn + cột mở rộng tự do ở phía sau):\n"
+        "eui.render_trades_table(\n"
+        "    df,  # Cần có: Open_Time, Type, Entry, SL, TP, Exit, PnL_USD, Reason (tự map từ Open_Time_UTC/Open_Price/PnL...)\n"
+        "    title='📋 Danh sách lệnh Stage 2',\n"
+        ")"
+    ),
+    "summary": (
+        "# Chuẩn bảng Tổng hợp hiệu suất / A-B:\n"
+        "eui.render_summary_table(\n"
+        "    df,  # Cần có: Net_USD, Max_DD, RF, PF, Trades (tự map từ Net_Profit/Winrate...)\n"
+        "    title='📊 Tổng hợp hiệu suất',\n"
+        ")"
+    ),
+}
+
+
+def validate_table_schema(
+    df: pd.DataFrame,
+    schema: str,
+    *,
+    auto_normalize: bool = True,
+    strict: bool = True,
+) -> pd.DataFrame:
+    """
+    Chuẩn hóa & kiểm duyệt Title cột theo chuẩn chung (`schema='trades'` hoặc `'summary'`).
+    Khi thiếu cột bắt buộc sẽ hiện khung đỏ kèm Doc mẫu gọi lại cho đúng.
+    """
+    key = str(schema).strip().lower()
+    if key == "trades":
+        std_cols, req_cols, aliases = STANDARD_TRADES_COLUMNS, STANDARD_TRADES_REQUIRED, TRADES_COL_ALIASES
+    elif key == "summary":
+        std_cols, req_cols, aliases = STANDARD_SUMMARY_COLUMNS, STANDARD_SUMMARY_REQUIRED, SUMMARY_COL_ALIASES
+    else:
+        raise ValueError(f"Unsupported schema='{schema}'. Choose 'trades' or 'summary'.")
+
+    work = df.copy()
+    if auto_normalize:
+        rename_map = {}
+        for c in work.columns:
+            target = aliases.get(c)
+            if target and target not in work.columns and target not in rename_map.values():
+                rename_map[c] = target
+        if rename_map:
+            work = work.rename(columns=rename_map)
+        if key == "trades" and "#" not in work.columns:
+            work.insert(0, "#", np.arange(1, len(work) + 1))
+
+    missing = [c for c in req_cols if c not in work.columns]
+    if missing:
+        doc_snip = _SCHEMA_DOC_SNIPPETS[key]
+        msg = (
+            f"⛔ [UI_TABLE_SCHEMA_MISMATCH] Bảng schema='{key}' thiếu cột bắt buộc: {missing}. "
+            f"Hiện có: {list(work.columns)}.\n\n📖 HƯỚNG DẪN SỬA NHANH:\n{doc_snip}"
+        )
+        safe_doc = doc_snip.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        try:
+            display(HTML(
+                f"<div style='margin:8px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+                f"border-radius:6px;color:#ffa198;font-size:12.5px;font-family:Segoe UI,Arial,sans-serif;'>"
+                f"<b style='color:#f85149;'>⛔ [UI_TABLE_SCHEMA_MISMATCH] Bảng '{key}' thiếu cột: {missing}</b><br>"
+                f"<span style='color:#8b949e;'>Cột hiện có: {list(work.columns)}</span>"
+                f"<div style='margin-top:8px;padding:8px 10px;background:#0d1117;border-left:3px solid #58a6ff;border-radius:4px;'>"
+                f"<div style='color:#58a6ff;font-weight:700;font-size:11.5px;margin-bottom:4px;'>📖 HƯỚNG DẪN GỌI ĐÚNG CHUẨN (DOC):</div>"
+                f"<pre style='margin:0;color:#e6edf3;font-size:11.5px;white-space:pre-wrap;'>{safe_doc}</pre>"
+                f"</div></div>"
+            ))
+        except Exception:
+            pass
+        if strict:
+            raise RuntimeError(msg)
+
+    # Sắp xếp đúng thứ tự cột chuẩn, giữ nguyên các cột mở rộng đặc thù từng project ở phía sau
+    ordered = [c for c in std_cols if c in work.columns] + [c for c in work.columns if c not in std_cols]
+    return work[ordered]
+
+
+def render_trades_table(
+    df: pd.DataFrame,
+    title: str = "📋 DANH SÁCH LỆNH CHUẨN",
+    subtitle: str = "",
+    *,
+    auto_normalize: bool = True,
+    strict_schema: bool = True,
+    max_rows: Optional[int] = None,
+    show_html: bool = True,
+) -> str:
+    """Render bảng danh sách lệnh theo đúng 11 cột chuẩn `STANDARD_TRADES_COLUMNS` + cột mở rộng."""
+    work = validate_table_schema(df, "trades", auto_normalize=auto_normalize, strict=strict_schema)
+    if max_rows is not None and len(work) > int(max_rows):
+        work = work.head(int(max_rows))
+    return render_table(
+        work,
+        title=title,
+        subtitle=subtitle,
+        left_cols=["Open_Time", "Close_Time", "Reason", "Snapshot", "Audit", "Chart"],
+        center_cols=["#", "Type"],
+        pin_baseline=False,
+        show_html=show_html,
+    )
+
+
+def render_summary_table(
+    df: pd.DataFrame,
+    title: str = "📊 TỔNG HỢP HIỆU SUẤT CHUẨN",
+    subtitle: str = "",
+    *,
+    auto_normalize: bool = True,
+    strict_schema: bool = True,
+    pin_baseline: bool = True,
+    show_html: bool = True,
+) -> str:
+    """Render bảng tổng hợp hiệu suất / A-B theo đúng chuẩn `STANDARD_SUMMARY_COLUMNS`."""
+    work = validate_table_schema(df, "summary", auto_normalize=auto_normalize, strict=strict_schema)
+    return render_table(
+        work,
+        title=title,
+        subtitle=subtitle,
+        pin_baseline=pin_baseline,
+        show_html=show_html,
+    )
+
+
 def render_table(
     df: pd.DataFrame,
     title: str = "EA QUANT TABLE",
@@ -146,19 +304,25 @@ def render_table(
     pin_baseline: bool = True,
     sortable: bool = True,
     show_html: bool = True,
+    schema: Optional[str] = None,
+    auto_normalize_schema: bool = True,
+    strict_schema: bool = True,
 ) -> str:
     """
     Render bảng dark-mode dùng chung cho mọi Stage trên Colab & Changelog HTML.
     - pin_baseline=True: khóa dòng BASELINE (A) luôn ở hàng 1 (khi mở & khi sắp xếp).
     - sortable=True: hiển thị 2 mũi tên nhỏ ▲▼ trên header để bấm sắp xếp tăng/giảm.
+    - schema: 'trades' hoặc 'summary' để tự động chuẩn hóa & kiểm duyệt tên cột.
     """
     work = df.copy()
+    if schema:
+        work = validate_table_schema(work, schema, auto_normalize=auto_normalize_schema, strict=strict_schema)
     if col_order:
         keep = [c for c in col_order if c in work.columns]
         work = work[keep]
 
-    left_set   = set(left_cols or ["Plan", "Strategy", "Mô_tả", "Verdict", "Stats_Verdict", "Reason", "Type"])
-    center_set = set(center_cols or ["Setting", "Link", "TF"])
+    left_set   = set(left_cols or ["Plan", "Strategy", "Mô_tả", "Verdict", "Stats_Verdict", "Reason", "Type", "Open_Time", "Close_Time"])
+    center_set = set(center_cols or ["#", "Setting", "Link", "TF"])
     wrap_set   = set(wrap_cols or ["Mô_tả"])
     fmt_map    = fmt_map or {}
 
