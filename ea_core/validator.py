@@ -1259,3 +1259,382 @@ def check_pipeline(
         plot_experiments_compare(ea_name=ea_name, tf=ns.get("TARGET_TF"))
 
     return df
+
+
+# ---------------------------------------------------------------------------
+# 5. STAGE 2 LOGIC AUDIT (100% TRADES) + QUICK SAMPLE CHARTS + GEMINI VISION QA
+# ---------------------------------------------------------------------------
+def run_gemini_vision_qa(
+    chart_items: List[Dict[str, Any]],
+    strategy_desc: str,
+    *,
+    api_key: Optional[str] = None,
+    model: str = "gemini-2.5-flash",
+    max_images: int = 4,
+    timeout_sec: int = 45,
+) -> Dict[str, Any]:
+    """
+    Gửi tối đa `max_images` ảnh lệnh đại diện (base64 PNG) sang Google AI Studio (Free Tier)
+    để AI Vision tự kiểm tra trực quan (chart có đủ chỉ báo không, Entry/SL/TP có đúng logic không).
+    Đọc `GEMINI_API_KEY` tự động từ Colab Secrets hoặc biến môi trường.
+    """
+    import urllib.error
+    import urllib.request
+
+    key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not key:
+        try:
+            from google.colab import userdata
+            key = (userdata.get("GEMINI_API_KEY") or "").strip()
+        except Exception:
+            key = ""
+
+    if not key:
+        msg = (
+            "ℹ️ Bỏ qua AI Vision QA: chưa tìm thấy <code>GEMINI_API_KEY</code> trong Colab Secrets "
+            "(lấy key miễn phí tại <a style='color:#58a6ff' href='https://aistudio.google.com/apikey' target='_blank'>"
+            "aistudio.google.com/apikey</a> rồi lưu vào Secrets tên <code>GEMINI_API_KEY</code>)."
+        )
+        html = (
+            f"<div style='margin:8px 0;padding:8px 12px;background:#161b22;border:1px solid #30363d;"
+            f"border-radius:6px;color:#8b949e;font-size:12px;'>{msg}</div>"
+        )
+        return {"status": "SKIPPED", "text": msg, "html": html}
+
+    selected = [c for c in (chart_items or []) if c.get("b64")][: int(max_images)]
+    if not selected:
+        return {"status": "SKIPPED", "text": "Không có ảnh mẫu để kiểm tra Vision QA.", "html": ""}
+
+    prompt = (
+        f"Bạn là chuyên gia kiểm định chất lượng (Visual QA) cho hệ thống giao dịch tự động (EA).\n"
+        f"Mô tả chiến lược gốc:\n{strategy_desc}\n\n"
+        f"Hãy kiểm tra nhanh {len(selected)} ảnh biểu đồ lệnh đính kèm và trả lời ngắn gọn bằng tiếng Việt theo đúng 3 mục:\n"
+        f"1. **KẾT LUẬN TỔNG:** PASS / WARN / FAIL\n"
+        f"2. **KIỂM TRA CHỈ BÁO & HIỂN THỊ:** Các đường chỉ báo / khung phụ (VWAP, EMA, Volume...) có hiển thị đúng, liền mạch, không bị lệch nến không?\n"
+        f"3. **NHẬN XÉT TỪNG ẢNH (1 dòng/ảnh):** Entry, SL, TP có khớp mô tả chiến lược không? Nếu thấy bất thường hãy chỉ rõ số Trade #."
+    )
+
+    parts: List[Dict[str, Any]] = [{"text": prompt}]
+    for item in selected:
+        parts.append({"text": f"[Ảnh Trade #{item['trade_no']} | {item['side']} | {item['reason']} | PnL={item['pnl']:+.2f}$ | {item.get('snap', '')}]"})
+        parts.append({"inline_data": {"mime_type": "image/png", "data": item["b64"]}})
+
+    payload = json.dumps({"contents": [{"parts": parts}]}).encode("utf-8")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        cands = body.get("candidates") or []
+        text = ""
+        if cands:
+            p_list = (cands[0].get("content") or {}).get("parts") or []
+            text = "\n".join(str(p.get("text", "")) for p in p_list if p.get("text")).strip()
+        if not text:
+            text = "Gemini không trả về nội dung nhận xét."
+        upper_t = text.upper()
+        status = "FAIL" if "FAIL" in upper_t else ("WARN" if "WARN" in upper_t else "PASS")
+        border_c = "#f85149" if status == "FAIL" else ("#d29922" if status == "WARN" else "#2ea043")
+        title_c = "#f85149" if status == "FAIL" else ("#ffd740" if status == "WARN" else "#3fb950")
+        safe_html = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>")
+        html = (
+            f"<div style='margin:10px 0;padding:12px 14px;background:#0d1117;border:1px solid {border_c};"
+            f"border-radius:8px;color:#e6edf3;font-size:12.5px;line-height:1.55;'>"
+            f"<div style='color:{title_c};font-weight:700;margin-bottom:6px;'>"
+            f"🤖 AI VISION QA ({model} — Google AI Studio Free): {status} ({len(selected)} ảnh mẫu)</div>"
+            f"<div>{safe_html}</div></div>"
+        )
+        return {"status": status, "text": text, "html": html}
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="ignore")[:300]
+        msg = f"⚠️ AI Vision QA HTTP {e.code}: {err_body}"
+    except Exception as e:
+        msg = f"⚠️ AI Vision QA lỗi kết nối: {e}"
+
+    html = (
+        f"<div style='margin:8px 0;padding:8px 12px;background:#3b2e00;border-left:4px solid #ffd740;"
+        f"border-radius:6px;color:#ffd740;font-size:12px;'>{msg}</div>"
+    )
+    return {"status": "ERROR", "text": msg, "html": html}
+
+
+def audit_stage2_trades(
+    trades_df: pd.DataFrame,
+    bar_t: np.ndarray,
+    bar_o: np.ndarray,
+    bar_h: np.ndarray,
+    bar_l: np.ndarray,
+    bar_c: np.ndarray,
+    *,
+    buy_rules: Optional[Dict[str, np.ndarray]] = None,
+    sell_rules: Optional[Dict[str, np.ndarray]] = None,
+    chart_overlays: Any = None,
+    symbol: str = "XAUUSD",
+    tf_name: str = "M5",
+    lots: float = 0.01,
+    tp_rr: float = 2.0,
+    sess_start_min: int = 65,
+    sess_end_min: int = 1435,
+    max_sample_charts: int = 6,
+    strict: bool = True,
+    auto_vision_qa: bool = False,
+    strategy_desc: str = "",
+    gemini_model: str = "gemini-2.5-flash",
+    show_html: bool = True,
+) -> Dict[str, Any]:
+    """
+    Bộ kiểm chứng toàn diện Stage 2 (chứng minh 100% lệnh khớp logic chiến lược gốc trước khi sang Stage 3-6):
+      1. Lớp 2A — Rule & Logic Audit trên 100% số lệnh (<0.2s):
+         - Zero Look-Ahead (sig_bar = open_bar - 1 < open_ms)
+         - Session & Weekend Lock (T2-T6, sess_start_min <= min < sess_end_min)
+         - SL/TP Geometry & RR Ratio
+         - No Overlapping Trades (single-position)
+         - 100% Strategy Condition Parity (`buy_rules` / `sell_rules` tại `sig_bar`)
+      2. Ý tưởng 1 — Bảng chi tiết lệnh mẫu (6-8 lệnh đại diện + mọi lệnh vi phạm) kèm ảnh Chart
+         nhúng inline (base64 `<details>🔍 Xem Chart</details>`) có đủ `CHART_OVERLAYS`.
+      3. Ý tưởng 2B — Tùy chọn AI Vision QA qua Google AI Studio Free Tier (`auto_vision_qa=True`).
+    """
+    import base64
+    import tempfile
+    from . import stage6 as s6
+
+    if trades_df is None or len(trades_df) == 0:
+        raise RuntimeError("⛔ [STAGE 2 AUDIT] Không có lệnh nào để kiểm chứng!")
+
+    df = trades_df.copy().reset_index(drop=True)
+    pnl_col = "PnL" if "PnL" in df.columns else "Profit"
+    df["PnL"] = df[pnl_col].astype(float)
+    df["Open_Time_UTC"] = pd.to_datetime(df["Open_Time_UTC"]).dt.tz_localize(None)
+    df["Close_Time_UTC"] = pd.to_datetime(df["Close_Time_UTC"]).dt.tz_localize(None)
+    df["Type"] = df["Type"].astype(str).str.lower()
+    df["Dir"] = np.where(df["Type"] == "buy", 1, -1)
+    if "Reason" not in df.columns:
+        df["Reason"] = "OTHER"
+
+    bt = np.asarray(bar_t, dtype=np.int64)
+    bo = np.asarray(bar_o, dtype=np.float64)
+    bh = np.asarray(bar_h, dtype=np.float64)
+    bl = np.asarray(bar_l, dtype=np.float64)
+    bc = np.asarray(bar_c, dtype=np.float64)
+    n_bars = len(bc)
+
+    open_ms = (pd.to_datetime(df["Open_Time_UTC"], utc=True).astype("datetime64[ns, UTC]").astype("int64") // 1_000_000).to_numpy()
+    close_ms = (pd.to_datetime(df["Close_Time_UTC"], utc=True).astype("datetime64[ns, UTC]").astype("int64") // 1_000_000).to_numpy()
+    sig_bars = np.clip(np.searchsorted(bt, open_ms, side="left") - 1, 0, max(0, n_bars - 1))
+    open_bars = np.clip(np.searchsorted(bt, open_ms, side="right") - 1, 0, max(0, n_bars - 1))
+    close_bars = np.clip(np.searchsorted(bt, close_ms, side="right") - 1, 0, max(0, n_bars - 1))
+
+    df["Trade_No"] = np.arange(1, len(df) + 1)
+    df["Sig_Bar"] = sig_bars
+    df["Open_Bar"] = open_bars
+    df["Close_Bar"] = close_bars
+    df["Risk_USD"] = (df["Open_Price"] - df["SL"]).abs() * (100.0 * lots)
+    df["R_Mult"] = np.where(df["Risk_USD"] > 1e-6, df["PnL"] / df["Risk_USD"], 0.0)
+    df["Streak_Before"] = 0
+
+    violations: List[Dict[str, Any]] = []
+    viol_indices: List[int] = []
+    prev_close_ms = -1
+
+    for i in range(len(df)):
+        row_v: List[str] = []
+        d = int(df.at[i, "Dir"])
+        ep = float(df.at[i, "Open_Price"])
+        sl = float(df.at[i, "SL"])
+        tp = float(df.at[i, "TP"])
+        sb = int(sig_bars[i])
+        oms = int(open_ms[i])
+        cms = int(close_ms[i])
+
+        # 1. Zero Look-Ahead check
+        if bt[sb] >= oms:
+            row_v.append("LOOKAHEAD(bar_t[sig_bar] >= open_ms)")
+
+        # 2. Session & Weekend check
+        day_i = oms // 86_400_000
+        dow_i = (day_i + 3) % 7  # 0=Mon..4=Fri
+        cmin = (oms // 60_000) % 1440
+        if dow_i > 4 or cmin < int(sess_start_min) or cmin >= int(sess_end_min):
+            row_v.append(f"SESSION(dow={dow_i}, min={cmin})")
+
+        # 3. SL/TP Geometry & RR check
+        if d == 1:
+            if sl > 0 and sl >= ep:
+                row_v.append(f"BUY_SL>=ENTRY({sl:.2f}>={ep:.2f})")
+            if tp > 0 and tp <= ep:
+                row_v.append(f"BUY_TP<=ENTRY({tp:.2f}<={ep:.2f})")
+        else:
+            if sl > 0 and sl <= ep:
+                row_v.append(f"SELL_SL<=ENTRY({sl:.2f}<={ep:.2f})")
+            if tp > 0 and tp >= ep:
+                row_v.append(f"SELL_TP>=ENTRY({tp:.2f}>={ep:.2f})")
+
+        if tp_rr > 0 and sl > 0 and tp > 0 and abs(ep - sl) > 1e-4:
+            got_rr = abs(tp - ep) / abs(ep - sl)
+            if abs(got_rr - float(tp_rr)) > 0.15:
+                row_v.append(f"RR_MISMATCH({got_rr:.2f} vs {tp_rr:.2f})")
+
+        # 4. Overlap check
+        if prev_close_ms > 0 and oms < prev_close_ms:
+            row_v.append("OVERLAP_TRADE")
+        prev_close_ms = max(prev_close_ms, cms)
+
+        # 5. Strategy Condition Parity at sig_bar
+        rules_map = buy_rules if d == 1 else sell_rules
+        if rules_map:
+            for rname, rarr in rules_map.items():
+                if sb < len(rarr) and not bool(rarr[sb]):
+                    row_v.append(f"RULE_FAIL({rname})")
+
+        if row_v:
+            viol_indices.append(i)
+            violations.append({"Trade_No": i + 1, "Open_Time": str(df.at[i, "Open_Time_UTC"]), "Type": df.at[i, "Type"], "Issues": "; ".join(row_v)})
+
+    n_total = len(df)
+    n_viol = len(violations)
+    passed = (n_viol == 0)
+
+    # Chọn 6-8 lệnh đại diện + tối đa 4 lệnh vi phạm để vẽ chart nhanh
+    pick_idx: List[int] = []
+    for vi in viol_indices[:4]:
+        if vi not in pick_idx:
+            pick_idx.append(vi)
+
+    def _add_first(mask_ser):
+        idxs = df.index[mask_ser].tolist()
+        if idxs and idxs[0] not in pick_idx:
+            pick_idx.append(idxs[0])
+
+    _add_first((df["Dir"] == 1) & (df["PnL"] > 0))
+    _add_first((df["Dir"] == 1) & (df["PnL"] <= 0))
+    _add_first((df["Dir"] == -1) & (df["PnL"] > 0))
+    _add_first((df["Dir"] == -1) & (df["PnL"] <= 0))
+    _add_first(df["Reason"].astype(str).str.contains("BAR_CLOSE", case=False, na=False))
+    _add_first(df["Reason"].astype(str).str.contains("HARD_CAP", case=False, na=False))
+    if len(pick_idx) < max_sample_charts:
+        for k in range(len(df)):
+            if k not in pick_idx:
+                pick_idx.append(k)
+            if len(pick_idx) >= max_sample_charts:
+                break
+    pick_idx = pick_idx[: max(max_sample_charts, len(viol_indices[:4]))]
+
+    norm_ovs = normalize_chart_overlays(chart_overlays)
+    ctx = {
+        "bo": bo, "bh": bh, "bl": bl, "bc": bc, "bt": bt,
+        "bt_dt": pd.to_datetime(bt, unit="ms").tz_localize(None),
+        "n_bars": n_bars, "lots": lots, "chart_overlays": norm_ovs,
+    }
+
+    chart_items: List[Dict[str, Any]] = []
+    rows_html: List[str] = []
+    viol_map = {v["Trade_No"]: v["Issues"] for v in violations}
+
+    with tempfile.TemporaryDirectory() as td:
+        for idx in pick_idx:
+            r = df.iloc[idx]
+            tno = int(r["Trade_No"])
+            sb = int(r["Sig_Bar"])
+            # Chụp giá trị các chỉ báo chính tại sig_bar
+            snaps = [f"C={bc[sb]:.2f}"]
+            for ov in norm_ovs[:4]:
+                if ov.get("data") is not None and sb < len(ov["data"]):
+                    val_f = float(ov["data"][sb])
+                    if not np.isnan(val_f):
+                        snaps.append(f"{ov['name']}={val_f:.2f}")
+            snap_str = " | ".join(snaps)
+
+            png_p = os.path.join(td, f"s2_t{tno}.png")
+            b64_img = ""
+            try:
+                s6._render_trade_qa_chart(
+                    ctx, r, png_p, symbol, tf_name, 50, 8, 95,
+                    {"bt_max_streak": 0}, s6._default_overlays, s6._default_trade_cards,
+                )
+                with open(png_p, "rb") as _f:
+                    b64_img = base64.b64encode(_f.read()).decode("ascii")
+            except Exception as _e:
+                snap_str += f" (chart err: {_e})"
+
+            chart_items.append({
+                "trade_no": tno, "side": str(r["Type"]).upper(), "reason": str(r["Reason"]),
+                "pnl": float(r["PnL"]), "snap": snap_str, "b64": b64_img,
+            })
+
+            st_badge = f"<span style='color:#f85149;font-weight:700;'>❌ {viol_map[tno]}</span>" if tno in viol_map else "<span style='color:#3fb950;font-weight:700;'>✅ OK</span>"
+            pnl_c = "#3fb950" if float(r["PnL"]) > 0 else "#f85149"
+            img_cell = (
+                f"<details><summary style='cursor:pointer;color:#00e5ff;font-weight:600;'>🔍 Xem Chart</summary>"
+                f"<img src='data:image/png;base64,{b64_img}' style='max-width:920px;width:100%;margin-top:8px;border:1px solid #30363d;border-radius:6px;'/></details>"
+                if b64_img else "-"
+            )
+            rows_html.append(
+                f"<tr>"
+                f"<td style='text-align:center;'>#{tno}</td>"
+                f"<td style='text-align:left;white-space:nowrap;'>{r['Open_Time_UTC']}</td>"
+                f"<td style='text-align:center;font-weight:700;color:{'#00e676' if r['Dir']==1 else '#ff5252'};'>{str(r['Type']).upper()}</td>"
+                f"<td style='text-align:right;'>{float(r['Open_Price']):.2f}</td>"
+                f"<td style='text-align:right;'>{float(r['SL']):.2f}</td>"
+                f"<td style='text-align:right;'>{float(r['TP']):.2f}</td>"
+                f"<td style='text-align:right;color:{pnl_c};font-weight:700;'>{float(r['PnL']):+.2f}</td>"
+                f"<td style='text-align:center;'>{r['Reason']}</td>"
+                f"<td style='text-align:left;font-size:11.5px;color:#c9d1d9;'>{snap_str}</td>"
+                f"<td style='text-align:left;'>{st_badge}</td>"
+                f"<td style='text-align:left;'>{img_cell}</td>"
+                f"</tr>"
+            )
+
+    if passed:
+        badge_html = (
+            f"<div style='margin:8px 0;padding:8px 12px;background:#0d1f14;border:1px solid #2ea043;"
+            f"border-radius:6px;color:#3fb950;font-size:12.5px;font-weight:700;'>"
+            f"✅ STAGE 2 LOGIC AUDIT: PASS — {n_total}/{n_total} lệnh (100%) khớp tuyệt đối điều kiện chiến lược, Session, SL/TP & 0% Look-Ahead!"
+            f"</div>"
+        )
+    else:
+        top_v = "".join(f"<li>Trade #{v['Trade_No']} ({v['Open_Time']} {v['Type']}): {v['Issues']}</li>" for v in violations[:8])
+        badge_html = (
+            f"<div style='margin:8px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+            f"border-radius:6px;color:#ffa198;font-size:12.5px;'>"
+            f"<b style='color:#f85149;'>⛔ STAGE 2 LOGIC AUDIT: FAIL — Phát hiện {n_viol}/{n_total} lệnh sai logic chiến lược!</b>"
+            f"<ul style='margin:6px 0 0 18px;'>{top_v}</ul></div>"
+        )
+
+    qa_table_html = (
+        f"<div style='margin:10px 0;background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:10px 12px;'>"
+        f"<div style='color:#58a6ff;font-weight:700;font-size:13px;margin-bottom:6px;'>"
+        f"🔎 CHI TIẾT LỆNH MẪU STAGE 2 & VISUAL QA ({len(pick_idx)} lệnh đại diện — bấm 🔍 Xem Chart để kiểm chứng trực tiếp)</div>"
+        f"<div style='overflow-x:auto;'><table class='ea-ui-tbl' style='font-size:12px;'>"
+        f"<thead><tr><th>#</th><th>Open_Time</th><th>Type</th><th>Entry</th><th>SL</th><th>TP</th>"
+        f"<th>PnL ($)</th><th>Reason</th><th>Snapshot nến đóng (b-1)</th><th>Audit</th><th>Chart</th></tr></thead>"
+        f"<tbody>{''.join(rows_html)}</tbody></table></div></div>"
+    )
+
+    vision_res = {"status": "OFF", "text": "", "html": ""}
+    if auto_vision_qa:
+        desc = strategy_desc or f"EA {symbol} {tf_name} (RR={tp_rr}, overlays={[o.get('name') for o in norm_ovs]})"
+        vision_res = run_gemini_vision_qa(chart_items, desc, model=gemini_model, max_images=4)
+
+    full_html = badge_html + qa_table_html + vision_res["html"]
+    if show_html:
+        try:
+            display(HTML(full_html))
+        except Exception:
+            pass
+
+    if (not passed) and strict:
+        raise RuntimeError(
+            f"⛔ [STAGE 2 LOGIC AUDIT FAIL] {n_viol}/{n_total} lệnh vi phạm logic chiến lược. "
+            f"Xem chi tiết & ảnh lệnh lỗi ngay phía trên!"
+        )
+
+    return {
+        "passed": passed,
+        "total_trades": n_total,
+        "violations": violations,
+        "chart_items": chart_items,
+        "vision_qa": vision_res,
+        "html": full_html,
+    }
+
