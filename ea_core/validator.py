@@ -410,12 +410,19 @@ def enable_changelog_guard(
     ip = get_ipython()
     if ip is None:
         return
-    if _CHANGELOG_GUARD_REGISTERED:
-        print(
-            f"✅ Stage 1 Guards cập nhật cấu hình "
-            f"(ALLOW_NO_OVERLAYS={_ALLOW_NO_OVERLAYS}, ALLOW_HARDCODED_STAGE2={_ALLOW_HARDCODED_STAGE2})."
-        )
-        return
+
+    # Gỡ sạch mọi hook Guard cũ (kể cả sau importlib.reload mà chưa Restart session)
+    _GUARD_TAG = "ea_core_stage1_guard"
+    _removed = 0
+    for _ev in ("pre_run_cell", "post_run_cell"):
+        _cbs = list(getattr(ip.events, "callbacks", {}).get(_ev, []))
+        for _fn in _cbs:
+            if getattr(_fn, "_ea_guard_tag", None) == _GUARD_TAG or getattr(_fn, "__name__", "") in ("_pre_check_cell", "_post_check_cell", "_check_cell"):
+                try:
+                    ip.events.unregister(_ev, _fn)
+                    _removed += 1
+                except Exception:
+                    pass
 
     stage_re = re.compile(stage_pattern, re.IGNORECASE | re.MULTILINE)
     cell_clock = {"start_ts": datetime.now(timezone.utc).timestamp()}
@@ -483,11 +490,14 @@ def enable_changelog_guard(
             if strict:
                 raise RuntimeError(msg)
 
+    _pre_check_cell._ea_guard_tag = _GUARD_TAG
+    _post_check_cell._ea_guard_tag = _GUARD_TAG
     ip.events.register("pre_run_cell", _pre_check_cell)
     ip.events.register("post_run_cell", _post_check_cell)
     _CHANGELOG_GUARD_REGISTERED = True
+    _swap_note = f" (hot-swapped {_removed} old hooks)" if _removed else ""
     print(
-        f"✅ Stage 1 Guards đã bật: AST Static Guard + Overlay Guard (ALLOW_NO_OVERLAYS={_ALLOW_NO_OVERLAYS}) "
+        f"✅ Stage 1 Guards đã bật{_swap_note}: AST Static Guard + Overlay Guard (ALLOW_NO_OVERLAYS={_ALLOW_NO_OVERLAYS}) "
         f"+ Stage 2 Modular Guard (ALLOW_HARDCODED_STAGE2={_ALLOW_HARDCODED_STAGE2}) + Runtime Changelog Guard (Stage 1→6)."
     )
 
