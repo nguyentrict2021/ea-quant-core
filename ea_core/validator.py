@@ -59,16 +59,89 @@ def get_experiments_csv_path(custom_path: Optional[str] = None) -> str:
 # ---------------------------------------------------------------------------
 # 1. CHANGELOG & STAGE GUARD (IPython post_run_cell hook)
 # ---------------------------------------------------------------------------
+def scan_cell_antipatterns(
+    raw_cell: str,
+    project_notebook: Optional[str] = None,
+) -> List[str]:
+    """
+    Quét tĩnh AST trước khi chạy cell trên Colab để chặn các lỗi AI hay sinh ra:
+      1. Hardcode số lượng lệnh trong assert: `assert len(df) == 555`
+      2. Hardcode tên notebook sai với `PROJECT_NOTEBOOK` đang mở
+      3. Nguy cơ Look-Ahead: `searchsorted(..., side="right") - 1` trên dữ liệu Open_Time
+      4. Lỗi đơn vị thời gian Pandas 2.x/3.x: `.astype("int64") // 1_000_000` thiếu `datetime64[ns`
+    """
+    import ast
+
+    issues: List[str] = []
+    if not raw_cell or "# skip static_guard" in raw_cell:
+        return issues
+
+    # 1. AST check: assert len(...) == <hardcoded int > 1>
+    try:
+        tree = ast.parse(raw_cell)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert) and isinstance(node.test, ast.Compare):
+                left = node.test.left
+                if (
+                    len(node.test.ops) == 1
+                    and isinstance(node.test.ops[0], ast.Eq)
+                    and len(node.test.comparators) == 1
+                ):
+                    comp = node.test.comparators[0]
+                    is_len_left = isinstance(left, ast.Call) and isinstance(left.func, ast.Name) and left.func.id == "len"
+                    is_const_int = isinstance(comp, ast.Constant) and isinstance(comp.value, int) and not isinstance(comp.value, bool) and comp.value > 1
+                    if is_len_left and is_const_int:
+                        issues.append(
+                            f"[HARDCODED_LEN_ASSERT] Dòng {node.lineno}: Phát hiện `assert len(...) == {comp.value}` "
+                            f"(gán số tĩnh!). Hãy so sánh động với `base_cur['Trades']` hoặc bỏ hardcode."
+                        )
+    except SyntaxError:
+        pass
+
+    # 2. Wrong notebook fallback check
+    if project_notebook:
+        cur_nb = os.path.basename(str(project_notebook))
+        for m in re.finditer(r'default\s*=\s*["\']([^"\']+\.ipynb)["\']', raw_cell):
+            fb_nb = os.path.basename(m.group(1))
+            if fb_nb != cur_nb and fb_nb != "EA_Project.ipynb":
+                issues.append(
+                    f"[WRONG_PROJECT_FALLBACK] Phát hiện `default=\"{fb_nb}\"` khác với notebook đang mở `{cur_nb}`."
+                )
+
+    # 3. Look-ahead searchsorted(side="right") - 1 on open_ms / Open_Time_UTC
+    if "# allow_right_searchsorted" not in raw_cell:
+        if ("open_ms" in raw_cell or "Open_Time_UTC" in raw_cell) and re.search(
+            r'searchsorted\s*\([^)]*side\s*=\s*["\']right["\']\s*\)\s*-\s*1', raw_cell
+        ):
+            issues.append(
+                "[LOOKAHEAD_SEARCHSORT] Phát hiện `searchsorted(..., side='right') - 1` trên Open_Time — "
+                "có thể gây Look-Ahead 1 nến (lấy nến đang chạy b thay vì nến đóng b-1). Dùng `side='left' - 1`."
+            )
+
+    # 4. Pandas 2.x/3.x int64 ms conversion without datetime64[ns
+    for ln_no, line in enumerate(raw_cell.splitlines(), start=1):
+        if '.astype("int64") // 1_000_000' in line or ".astype('int64') // 1_000_000" in line:
+            if "datetime64[ns" not in line:
+                issues.append(
+                    f"[PANDAS_MS_UNIT_BUG] Dòng {ln_no}: `.astype('int64') // 1_000_000` thiếu `.astype('datetime64[ns, UTC]')` "
+                    f"(dễ sai đơn vị 10^6 lần trên Pandas 2.x/3.x)."
+                )
+
+    return issues
+
+
 def enable_changelog_guard(
     stage_pattern: str = r"^\s*#@title\s+Stage\s+\d+",
     required_call: str = "append_stage_changelog",
     strict: bool = False,
+    enable_static_guard: bool = True,
 ) -> None:
     """
-    Tự động kiểm tra sau mỗi cell trên Google Colab:
-    - Chỉ kiểm tra các cell có `#@title Stage <số>`.
-    - Cho phép bỏ qua bằng comment `# skip append_stage_changelog`.
-    - Nếu thiếu `append_stage_changelog` -> hiện cảnh báo vàng (hoặc raise lỗi nếu strict=True).
+    Chốt bảo vệ toàn cục kích hoạt từ Stage 1 (IPython pre_run_cell + post_run_cell):
+    - pre_run_cell: Quét tĩnh AST chặn hardcode `assert len(...) == <số>`, sai tên notebook,
+      Look-Ahead `side='right'`, và lỗi đơn vị Pandas ms trước khi cell kịp chạy.
+    - post_run_cell: Kiểm tra mọi cell `#@title Stage <số>` phải gọi `append_stage_changelog`
+      (hoặc `run_stage6_standard` / `# skip append_stage_changelog`).
     """
     global _CHANGELOG_GUARD_REGISTERED
     ip = get_ipython()
@@ -77,7 +150,30 @@ def enable_changelog_guard(
 
     stage_re = re.compile(stage_pattern, re.IGNORECASE | re.MULTILINE)
 
-    def _check_cell(result):
+    def _pre_check_cell(info):
+        if not enable_static_guard:
+            return
+        code = (getattr(info, "raw_cell", "") or "")
+        if not stage_re.search(code):
+            return
+        proj_nb = ip.user_ns.get("PROJECT_NOTEBOOK")
+        issues = scan_cell_antipatterns(code, project_notebook=proj_nb)
+        if issues:
+            li_html = "".join(f"<li style='margin:3px 0;'>{it}</li>" for it in issues)
+            display(HTML(
+                f"<div style='margin:8px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+                f"border-radius:6px;color:#ffa198;font-size:12.5px;'>"
+                f"<b style='color:#f85149;'>🛡️ STAGE 1 STATIC GUARD PHÁT HIỆN {len(issues)} LỖI CODE TRƯỚC KHI CHẠY:</b>"
+                f"<ul style='margin:6px 0 0 18px;padding:0;'>{li_html}</ul>"
+                f"</div>"
+            ))
+            if strict:
+                raise RuntimeError(
+                    "⛔ [STAGE 1 STATIC GUARD] Chặn chạy cell vì phát hiện lỗi hardcode/logic:\n"
+                    + "\n".join(f"  - {it}" for it in issues)
+                )
+
+    def _post_check_cell(result):
         code = (getattr(result.info, "raw_cell", "") or "")
         if result.error_in_exec is not None or result.error_before_exec is not None:
             return
@@ -85,7 +181,7 @@ def enable_changelog_guard(
             return
         if "# skip append_stage_changelog" in code:
             return
-        if required_call not in code:
+        if required_call not in code and "run_stage6_standard" not in code:
             msg = (
                 f"⚠️ [VALIDATOR GUARD] Cell Stage này chưa gọi `{required_call}(...)` — "
                 f"kết quả chạy chưa được ghi vào changelog HTML!"
@@ -99,9 +195,13 @@ def enable_changelog_guard(
                 f'{msg}</div>'
             ))
 
-    ip.events.register("post_run_cell", _check_cell)
+    ip.events.register("pre_run_cell", _pre_check_cell)
+    ip.events.register("post_run_cell", _post_check_cell)
     _CHANGELOG_GUARD_REGISTERED = True
-    print("✅ Validator Changelog Guard đã bật (sẽ tự nhắc nếu cell Stage nào thiếu append_stage_changelog).")
+    print("✅ Stage 1 Guards đã bật: AST Static Guard (chặn hardcode/Look-Ahead) + Changelog Guard.")
+
+
+enable_stage1_guards = enable_changelog_guard
 
 
 # ---------------------------------------------------------------------------

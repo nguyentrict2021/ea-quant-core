@@ -820,3 +820,266 @@ loadTV().then(()=>{{if(TRADES_META.length)openTradeReplay(0);}});
             "Trades": n_trades,
         },
     }
+
+
+def run_stage6_standard(
+    ns: Dict[str, Any],
+    *,
+    ea_version: str = "v1.0",
+    trade_source: str = "auto_champion",
+    max_export_charts: int = 100,
+    download_zip: bool = False,
+    run_validator: bool = True,
+    extra_base_params: Optional[Dict[str, Any]] = None,
+    series_dict: Optional[Dict[str, np.ndarray]] = None,
+    drive_root_folder: str = "EA_Reports",
+) -> Dict[str, Any]:
+    """
+    Hàm Stage 6 dùng chung 1-call cho MỌI project EA (không hardcode số lệnh hay tên notebook):
+      - Tự đọc Champion / Base hiện tại từ `*_base_history.json`.
+      - Tự chọn bảng lệnh theo `trade_source`:
+          * 'auto_champion': oos_df_cache[champion_plan] -> b1_oos_trades_df -> colab_trades_df
+          * 'live_oos'     : live_oos_trades_df
+          * 'noai'         : colab_trades_df
+      - Đối chiếu động `len(trades_s6) == base_cur['Trades']` (khi dùng auto_champion).
+      - Tự gom OHLC + chuẩn hóa cột + chạy run_stage6_release + ghi Changelog + chạy check_pipeline.
+    """
+    from . import ui as eui
+    from . import validator as val
+
+    t0 = time.time()
+    proj_nb = str(ns.get("PROJECT_NOTEBOOK") or eui.get_colab_notebook_name(default="EA_Project.ipynb"))
+    proj_name = os.path.splitext(os.path.basename(proj_nb))[0]
+    proj_dir = str(
+        ns.get("PROJECT_DIR")
+        or (f"/content/drive/MyDrive/{drive_root_folder}/{proj_name}" if os.path.exists("/content/drive/MyDrive") else f"/content/{drive_root_folder}/{proj_name}")
+    )
+    ea_name = str(ns.get("EA_NAME") or proj_name)
+    symbol = str(ns.get("SYMBOL", "XAUUSD"))
+    tf_name = str(ns.get("TARGET_TF", "M5"))
+    stage_title = f"Stage 6 [{ea_name}]: Release Report (HTML/PDF/.set + Live Charts + Registry)"
+
+    # 1. Đọc Champion / Base hiện tại từ *_base_history.json
+    hist_path = os.path.join(proj_dir, f"{proj_name}_base_history.json")
+    base_cur = None
+    if os.path.isfile(hist_path):
+        try:
+            with open(hist_path, "r", encoding="utf-8") as f:
+                base_cur = (json.load(f) or {}).get("current")
+        except Exception:
+            base_cur = None
+
+    champion_plan = str(base_cur.get("Plan", "A_Base_B1_LightGBM")) if isinstance(base_cur, dict) else "Base_NoAI"
+
+    # 2. Tự động gom mảng nến OHLC từ ns
+    def _pick_arr(*keys):
+        for k in keys:
+            if k in ns and ns[k] is not None:
+                return np.asarray(ns[k])
+        bd = ns.get("bar_data")
+        if isinstance(bd, dict):
+            for k in keys:
+                if k in bd and bd[k] is not None:
+                    return np.asarray(bd[k])
+        raise KeyError(f"[Stage 6] Không tìm thấy mảng nến trong: {keys}. Hãy chạy Stage 1 → Stage 2 & 3 trước!")
+
+    bar_t = _pick_arr("bar_t", "bar_open_ms", "b_ms")
+    bar_o = _pick_arr("bar_o", "bar_open", "b_open")
+    bar_h = _pick_arr("bar_h", "bar_high", "b_high")
+    bar_l = _pick_arr("bar_l", "bar_low", "b_low")
+    bar_c = _pick_arr("bar_c", "bar_close", "b_close")
+
+    # 3. Chọn động bảng lệnh theo trade_source (0% hardcode số lượng lệnh)
+    src_df, src_label = None, ""
+    oos_cache = ns.get("oos_df_cache") if isinstance(ns.get("oos_df_cache"), dict) else {}
+    if trade_source == "live_oos":
+        src_df = ns.get("live_oos_trades_df")
+        src_label = f"live_oos_trades_df ({ns.get('LIVE_PLAN_NAME', champion_plan)})"
+    elif trade_source == "noai":
+        src_df = ns.get("colab_trades_df")
+        src_label = "colab_trades_df (NoAI)"
+    else:
+        if champion_plan in oos_cache and isinstance(oos_cache[champion_plan], pd.DataFrame) and len(oos_cache[champion_plan]) > 0:
+            src_df = oos_cache[champion_plan]
+            src_label = f"oos_df_cache['{champion_plan}']"
+        elif isinstance(ns.get("b1_oos_trades_df"), pd.DataFrame) and len(ns["b1_oos_trades_df"]) > 0:
+            src_df = ns["b1_oos_trades_df"]
+            src_label = "b1_oos_trades_df"
+        elif isinstance(ns.get("colab_trades_df"), pd.DataFrame) and len(ns["colab_trades_df"]) > 0:
+            src_df = ns["colab_trades_df"]
+            src_label = "colab_trades_df"
+
+    if not isinstance(src_df, pd.DataFrame) or len(src_df) == 0:
+        val.require_stage_data(
+            ns,
+            required_any=["b1_oos_trades_df", "live_oos_trades_df", "colab_trades_df"],
+            stage_name="Stage 6",
+            run_first="Stage 1 → Stage 2 & 3 → Stage 4C",
+        )
+
+    trades_s6 = src_df.copy()
+
+    # Đối chiếu động số lệnh với base_cur['Trades'] (chỉ khi chạy đúng auto_champion)
+    if trade_source == "auto_champion" and isinstance(base_cur, dict) and "Trades" in base_cur:
+        exp_trades = int(base_cur["Trades"])
+        if len(trades_s6) != exp_trades:
+            raise RuntimeError(
+                f"⛔ [Stage 6 Parity] Nguồn {src_label} có {len(trades_s6)} lệnh, không khớp với Base hiện tại "
+                f"'{champion_plan}' ({exp_trades} lệnh trong {os.path.basename(hist_path)}). "
+                f"Hãy chạy lại Stage 4C trước!"
+            )
+
+    # Chuẩn hóa đầy đủ cột cho run_stage6_release
+    if "PnL" not in trades_s6.columns and "Profit" in trades_s6.columns:
+        trades_s6["PnL"] = trades_s6["Profit"]
+
+    if "Close_Time_UTC" not in trades_s6.columns:
+        for _alt in ("Exit_Time_UTC", "Close_Time", "Exit_Time", "close_time"):
+            if _alt in trades_s6.columns:
+                trades_s6["Close_Time_UTC"] = trades_s6[_alt]
+                break
+        else:
+            trades_s6["Close_Time_UTC"] = trades_s6["Open_Time_UTC"]
+
+    for _target, _alts in {
+        "Open_Price":  ("Entry_Price", "open_price", "entry_price", "Price_Open", "OpenPrice", "Entry"),
+        "Close_Price": ("Exit_Price", "close_price", "exit_price", "Price_Close", "ClosePrice", "Exit"),
+        "SL":          ("sl", "SL_Price", "StopLoss", "sl_price"),
+        "TP":          ("tp", "TP_Price", "TakeProfit", "tp_price"),
+        "Type":        ("type", "Dir_Str", "Side", "side", "Action"),
+    }.items():
+        if _target not in trades_s6.columns:
+            for _a in _alts:
+                if _a in trades_s6.columns:
+                    trades_s6[_target] = trades_s6[_a]
+                    break
+
+    if "Type" not in trades_s6.columns:
+        trades_s6["Type"] = np.where(trades_s6.get("Dir", 1) > 0, "buy", "sell")
+
+    _bar_ms_arr = np.asarray(bar_t, dtype=np.int64)
+    _bar_c_arr = np.asarray(bar_c, dtype=np.float64)
+    if "Open_Price" not in trades_s6.columns:
+        _o_ms = (pd.to_datetime(trades_s6["Open_Time_UTC"], utc=True).astype("datetime64[ns, UTC]").astype("int64") // 1_000_000).to_numpy()
+        _idx_o = np.clip(np.searchsorted(_bar_ms_arr, _o_ms, side="left") - 1, 0, len(_bar_c_arr) - 1)
+        trades_s6["Open_Price"] = _bar_c_arr[_idx_o]
+    if "Close_Price" not in trades_s6.columns:
+        _c_ms = (pd.to_datetime(trades_s6["Close_Time_UTC"], utc=True).astype("datetime64[ns, UTC]").astype("int64") // 1_000_000).to_numpy()
+        _idx_c = np.clip(np.searchsorted(_bar_ms_arr, _c_ms, side="left") - 1, 0, len(_bar_c_arr) - 1)
+        trades_s6["Close_Price"] = _bar_c_arr[_idx_c]
+    if "SL" not in trades_s6.columns:
+        trades_s6["SL"] = trades_s6["Open_Price"]
+    if "TP" not in trades_s6.columns:
+        trades_s6["TP"] = trades_s6["Open_Price"]
+
+    # 4. Gom tham số động từ Stage 2 & 3 (BASE_PARAMS hoặc biến toàn cục)
+    bp = dict(ns.get("BASE_PARAMS") or {})
+    for k_ns, k_bp in (
+        ("FIXED_LOT", "fixed_lot"),
+        ("MAX_SL_USD", "max_sl_usd"),
+        ("MAX_DAILY_LOSS", "max_daily_loss"),
+        ("SESS_START_MIN", "sess_start_min"),
+        ("SESS_END_MIN", "sess_end_min"),
+        ("FRI_CLOSE_MIN", "fri_close_min"),
+        ("SWING_LB", "swing_lb"),
+        ("SL_ATR_BUF", "sl_atr_buf"),
+        ("TP_RR", "tp_rr"),
+        ("VOL_MULT", "vol_mult"),
+    ):
+        if k_bp not in bp and k_ns in ns and ns[k_ns] is not None:
+            bp[k_bp] = ns[k_ns]
+    if extra_base_params:
+        bp.update(extra_base_params)
+    bp["Champion_Plan"] = champion_plan
+
+    print(f"✅ Dữ liệu Stage 6: {src_label} ({len(trades_s6)} lệnh) | Tổng PnL: {trades_s6['PnL'].sum():.2f}")
+
+    res_s6 = run_stage6_release(
+        ea_name=ea_name,
+        ea_version=ea_version,
+        symbol=symbol,
+        tf_name=tf_name,
+        colab_trades_df=trades_s6,
+        bar_t=bar_t,
+        bar_o=bar_o,
+        bar_h=bar_h,
+        bar_l=bar_l,
+        bar_c=bar_c,
+        lots=float(bp.get("fixed_lot", 0.01)),
+        init_cap=float(ns.get("INIT_BALANCE", 1000.0)),
+        max_sl_usd=float(bp.get("max_sl_usd", 20.0)),
+        max_daily_loss_usd=float(bp.get("max_daily_loss", 100.0)),
+        sess_start_min=int(bp.get("sess_start_min", 65)),
+        sess_end_min=int(bp.get("sess_end_min", 1435)),
+        series_dict=series_dict,
+        mc_stats=(ns.get("mc_stats") or None),
+        base_params=bp,
+        pre_entry_bars=60,
+        post_exit_bars=8,
+        max_export_charts=int(max_export_charts),
+        chart_dpi=110,
+        upload_to_drive=True,
+        download_zip=bool(download_zip),
+        drive_root_folder=drive_root_folder,
+        log_registry=True,
+    )
+
+    html_path = res_s6.get("html_path") if isinstance(res_s6, dict) else None
+    pdf_path = res_s6.get("pdf_path") if isinstance(res_s6, dict) else None
+    m_s6 = (res_s6.get("metrics") or {}) if isinstance(res_s6, dict) else {}
+
+    summary_df = pd.DataFrame([{
+        "Plan": champion_plan,
+        "Source": src_label,
+        "Symbol": symbol,
+        "TF": tf_name,
+        "Net_Profit": round(float(m_s6.get("Net_Profit", trades_s6["PnL"].sum())), 2),
+        "Max_DD": round(float(m_s6.get("Max_DD", 0.0)), 2),
+        "RF": round(float(m_s6.get("RF", 0.0)), 3),
+        "PF": round(float(m_s6.get("PF", 0.0)), 3),
+        "Trades": int(m_s6.get("Trades", len(trades_s6))),
+        "HTML": "✅" if (html_path and os.path.isfile(str(html_path))) else "❌",
+        "PDF": "✅" if (pdf_path and os.path.isfile(str(pdf_path))) else "❌",
+    }])
+
+    table_html = eui.render_table(
+        summary_df,
+        title=f"📦 {stage_title} ({time.time() - t0:.1f}s)",
+        subtitle=f"Nguồn: <b>{src_label}</b> | HTML: {html_path} | PDF: {pdf_path}",
+        center_cols=["Symbol", "TF", "HTML", "PDF"],
+        pin_baseline=False,
+        show_html=True,
+    )
+
+    eui.append_stage_changelog(
+        project_notebook=proj_nb,
+        stage_num=6,
+        stage_title=stage_title,
+        inputs_dict={
+            "PLAN": champion_plan,
+            "TRADE_SOURCE": src_label,
+            "EA_VERSION": ea_version,
+            "SYMBOL": symbol,
+            "TF": tf_name,
+            "TRADES": len(trades_s6),
+            "MAX_EXPORT_CHARTS": max_export_charts,
+            "HTML_FILE": str(html_path),
+            "PDF_FILE": str(pdf_path),
+        },
+        result_table_html=table_html,
+        summary_metrics={
+            "Net_USD": round(float(m_s6.get("Net_Profit", trades_s6["PnL"].sum())), 2),
+            "Max_DD": round(float(m_s6.get("Max_DD", 0.0)), 2),
+            "RF": round(float(m_s6.get("RF", 0.0)), 3),
+            "PF": round(float(m_s6.get("PF", 0.0)), 3),
+            "Trades": int(m_s6.get("Trades", len(trades_s6))),
+        },
+    )
+
+    ns["res_s6"] = res_s6
+    ns["trades_s6"] = trades_s6
+    if run_validator:
+        ns["val_df"] = val.check_pipeline(ns)
+
+    return res_s6
+
