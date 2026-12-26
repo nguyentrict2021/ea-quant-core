@@ -166,16 +166,20 @@ def update_base_history(
     min_trades_promote: int = 100,
     drive_root: str = "/content/drive/MyDrive/EA_Reports",
     force_reset: bool = False,
+    fingerprint: Optional[str] = None,
+    auto_reset_on_fingerprint_change: bool = False,
 ) -> Tuple[dict, bool, str]:
     """
     Quản lý Base hiện tại & tự động Promote khi ứng viên mới vượt đồng thời:
       Net_Profit ↑, RF ↑, Max_DD ↓ và Trades >= min_trades_promote.
+    Hỗ trợ `fingerprint` để phát hiện Base cũ bị stale khi đổi logic/khung dữ liệu.
     """
     now_s = datetime.now(timezone.utc).strftime("%H:%M %d/%m/%Y")
     has_drive = os.path.exists("/content/drive/MyDrive")
     state_path = _base_hist_path(project_notebook, drive_root) if has_drive else None
 
     state = None
+    fp_reset_note = ""
     if has_drive and (not force_reset) and state_path and os.path.exists(state_path):
         try:
             with open(state_path, "r", encoding="utf-8") as f:
@@ -183,9 +187,21 @@ def update_base_history(
         except Exception:
             state = None
 
+    if state and fingerprint is not None:
+        saved_fp = state.get("fingerprint")
+        if saved_fp != fingerprint:
+            if auto_reset_on_fingerprint_change:
+                fp_reset_note = f" (Auto-reset do đổi fingerprint: {saved_fp} → {fingerprint})"
+                state = None
+            else:
+                state["fingerprint_mismatch"] = {"saved": saved_fp, "current": fingerprint}
+        else:
+            state.pop("fingerprint_mismatch", None)
+
     if not state or not state.get("current"):
         seed = baseline_fallback or candidate_row
         state = {
+            "fingerprint": fingerprint,
             "current": {k: (float(v) if isinstance(v, (int, float, np.number)) else v) for k, v in seed.items()},
             "history": [{
                 "time": now_s,
@@ -196,7 +212,7 @@ def update_base_history(
                 "dd": float(seed["Max_DD"]),
                 "rf": float(seed["RF"]),
                 "trades": int(seed["Trades"]),
-                "reason": "Khởi tạo Base đầu tiên cho project.",
+                "reason": "Khởi tạo Base đầu tiên cho project." + fp_reset_note,
             }],
         }
         if has_drive and state_path:
@@ -232,12 +248,119 @@ def update_base_history(
             k: (float(v) if isinstance(v, (int, float, np.number)) else v)
             for k, v in candidate_row.items()
         }
+        if fingerprint is not None:
+            state["fingerprint"] = fingerprint
+            state.pop("fingerprint_mismatch", None)
         if has_drive and state_path:
             with open(state_path, "w", encoding="utf-8") as f:
                 json.dump(state, f, ensure_ascii=False, indent=2)
         return state, True, reason
 
     return state, False, ""
+
+
+def assert_cross_table_consistency(
+    ab_df: Optional[pd.DataFrame] = None,
+    base_state: Optional[dict] = None,
+    summary_metrics: Optional[dict] = None,
+    strict: bool = True,
+    tol_float: float = 0.02,
+    stage_label: str = "Stage",
+) -> Tuple[bool, List[str], str]:
+    """
+    Cơ quan Kiểm soát đối chiếu chéo giữa các bảng trước khi Stage được PASS:
+      1. Fingerprint Parity: phát hiện Base cũ bị stale do đổi logic/dữ liệu.
+      2. Same-Plan Metric Parity: nếu Plan của Base hiện tại có mặt trong `ab_df`,
+         Net_Profit / Max_DD / RF / Trades bắt buộc phải khớp nhau.
+      3. Delta Math Parity: kiểm tra ΔNet_vs_A, ΔDD_vs_A, ΔRF_vs_A trong `ab_df`.
+      4. Summary-to-Base Parity: kiểm tra `summary_metrics` khớp `base_state['current']`.
+    Trả về (passed, issues, badge_html). Nếu strict=True và có lỗi sẽ raise RuntimeError.
+    """
+    issues: List[str] = []
+
+    # 1. Fingerprint stale check
+    if isinstance(base_state, dict) and base_state.get("fingerprint_mismatch"):
+        fm = base_state["fingerprint_mismatch"]
+        issues.append(
+            f"[STALE_BASE_FINGERPRINT] Base cũ trên Drive thuộc fingerprint='{fm.get('saved')}' "
+            f"khác lần chạy hiện tại='{fm.get('current')}'. Hãy bật FORCE_RESET_BASE=True hoặc xóa base_history.json cũ."
+        )
+
+    # 2. Same-Plan Metric Parity (ab_df vs base_state['current'])
+    if isinstance(ab_df, pd.DataFrame) and len(ab_df) > 0 and isinstance(base_state, dict) and base_state.get("current"):
+        cur = base_state["current"]
+        cur_plan = str(cur.get("Plan", ""))
+        if "Plan" in ab_df.columns and cur_plan:
+            hit = ab_df[ab_df["Plan"].astype(str) == cur_plan]
+            if len(hit) > 0:
+                row = hit.iloc[0]
+                for col, is_int in (("Net_Profit", False), ("Max_DD", False), ("RF", False), ("Trades", True)):
+                    if col in row and col in cur:
+                        v_tbl = float(row[col])
+                        v_cur = float(cur[col])
+                        diff = abs(v_tbl - v_cur)
+                        if (is_int and int(round(diff)) != 0) or ((not is_int) and diff > tol_float):
+                            issues.append(
+                                f"[CROSS_TABLE_MISMATCH] Plan '{cur_plan}' lệch cột {col}: "
+                                f"Bảng hiện tại={v_tbl} vs Lịch sử Base={v_cur} (Δ={v_tbl - v_cur:+.3f}). "
+                                f"Base cũ đang bị stale — hãy bật FORCE_RESET_BASE=True."
+                            )
+
+    # 3. Delta Math Parity inside ab_df
+    if isinstance(ab_df, pd.DataFrame) and len(ab_df) > 0 and "ΔNet_vs_A" in ab_df.columns:
+        base_rows = ab_df[ab_df["Plan"].astype(str).str.startswith("A_Base")] if "Plan" in ab_df.columns else ab_df.iloc[:1]
+        b_row = base_rows.iloc[0] if len(base_rows) > 0 else ab_df.iloc[0]
+        for idx_r, r in ab_df.iterrows():
+            for metric_c, delta_c in (("Net_Profit", "ΔNet_vs_A"), ("Max_DD", "ΔDD_vs_A"), ("RF", "ΔRF_vs_A")):
+                if metric_c in ab_df.columns and delta_c in ab_df.columns:
+                    exp_d = float(r[metric_c]) - float(b_row[metric_c])
+                    got_d = float(r[delta_c])
+                    if abs(exp_d - got_d) > tol_float:
+                        issues.append(
+                            f"[DELTA_MATH_ERROR] Dòng '{r.get('Plan', idx_r)}' cột {delta_c}={got_d} "
+                            f"không khớp {metric_c} - Base ({exp_d:.3f})."
+                        )
+
+    # 4. Summary-to-Base Parity
+    if isinstance(summary_metrics, dict) and isinstance(base_state, dict) and base_state.get("current"):
+        cur = base_state["current"]
+        pairs = (("Net_USD", "Net_Profit"), ("Net_Profit", "Net_Profit"), ("Max_DD", "Max_DD"), ("RF", "RF"), ("Trades", "Trades"))
+        for sk, ck in pairs:
+            if sk in summary_metrics and ck in cur:
+                sv, cv = float(summary_metrics[sk]), float(cur[ck])
+                if abs(sv - cv) > tol_float:
+                    issues.append(
+                        f"[SUMMARY_MISMATCH] summary_metrics['{sk}']={sv} khác Base['{ck}']={cv}."
+                    )
+
+    passed = (len(issues) == 0)
+    if passed:
+        badge_html = (
+            f"<div style='margin:8px 0;padding:8px 12px;background:#0d1f14;border:1px solid #2ea043;"
+            f"border-radius:6px;color:#3fb950;font-size:12.5px;font-weight:600;'>"
+            f"✅ VALIDATOR CROSS-TABLE CONSISTENCY: PASS — Tất cả bảng, Lịch sử Base và Summary khớp 100% ({stage_label})."
+            f"</div>"
+        )
+    else:
+        li_html = "".join(f"<li style='margin:3px 0;'>{it}</li>" for it in issues)
+        badge_html = (
+            f"<div style='margin:8px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+            f"border-radius:6px;color:#ffa198;font-size:12.5px;'>"
+            f"<b style='color:#f85149;'>⛔ VALIDATOR CROSS-TABLE CONSISTENCY: FAIL ({len(issues)} lỗi — {stage_label})</b>"
+            f"<ul style='margin:6px 0 0 18px;padding:0;'>{li_html}</ul>"
+            f"</div>"
+        )
+        if strict:
+            try:
+                display(HTML(badge_html))
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"⛔ VALIDATOR BLOCKED STAGE PASS ({stage_label}) — phát hiện {len(issues)} lỗi lệch số liệu giữa các bảng:\n"
+                + "\n".join(f"  - {it}" for it in issues)
+            )
+
+    return passed, issues, badge_html
 
 
 def render_base_history_html(base_state: dict, min_trades_promote: int = 100) -> str:
