@@ -475,7 +475,7 @@ def verify_changelog_written(
 
 
 def enable_changelog_guard(
-    stage_pattern: str = r"^\s*#@title\b.*?\bStage\s+(\d+)",
+    stage_pattern: str = r"^\s*#\s*@title\b.*?\bStage\s+(\d+)",
     required_call: str = "append_stage_changelog",
     strict: bool = False,
     enable_static_guard: bool = True,
