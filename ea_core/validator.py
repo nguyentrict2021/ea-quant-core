@@ -59,6 +59,15 @@ def get_experiments_csv_path(custom_path: Optional[str] = None) -> str:
 # ---------------------------------------------------------------------------
 # 1. CHANGELOG & STAGE GUARD (IPython post_run_cell hook)
 # ---------------------------------------------------------------------------
+_ALLOW_NO_OVERLAYS = False
+_ALLOW_HARDCODED_STAGE2 = False
+
+_COND_ENUM_TOKENS = (
+    "ABOVE", "BELOW", "CROSS_UP", "CROSS_DOWN",
+    "ABOVE_EQ", "BELOW_EQ", "RISING", "FALLING", "TOUCH_UP", "TOUCH_DOWN",
+)
+
+
 def scan_cell_antipatterns(
     raw_cell: str,
     project_notebook: Optional[str] = None,
@@ -70,7 +79,9 @@ def scan_cell_antipatterns(
       2. Hardcode tên notebook sai với `PROJECT_NOTEBOOK` đang mở
       3. Nguy cơ Look-Ahead: `searchsorted(..., side="right") - 1` trên dữ liệu Open_Time
       4. Lỗi đơn vị thời gian Pandas 2.x/3.x: `.astype("int64") // 1_000_000` thiếu `datetime64[ns`
-      5. Cấm tự ý bật `ALLOW_NO_OVERLAYS = True` ở ngoài Stage 1
+      5. Cấm tự ý bật `ALLOW_NO_OVERLAYS` hoặc `ALLOW_HARDCODED_STAGE2` ở ngoài Stage 1
+      6. Stage 2 Modular Condition Guard: bắt buộc dùng `ea_core.signals` (`eval_cond` + `parse_cond`)
+         và khai báo điều kiện qua dropdown `#@param` (không gán cứng điều kiện trong code).
     """
     import ast
 
@@ -78,7 +89,8 @@ def scan_cell_antipatterns(
     if not raw_cell or "# skip static_guard" in raw_cell:
         return issues
 
-    # 1 & 5. AST checks: hardcoded len assert + illegal ALLOW_NO_OVERLAYS outside Stage 1
+    tree = None
+    # 1 & 5. AST checks: hardcoded len assert + illegal Stage-1-only flag overrides
     try:
         tree = ast.parse(raw_cell)
         for node in ast.walk(tree):
@@ -99,10 +111,10 @@ def scan_cell_antipatterns(
                         )
             elif stage_num is not None and stage_num != 1 and isinstance(node, ast.Assign):
                 for tgt in node.targets:
-                    if isinstance(tgt, ast.Name) and tgt.id == "ALLOW_NO_OVERLAYS":
+                    if isinstance(tgt, ast.Name) and tgt.id in ("ALLOW_NO_OVERLAYS", "ALLOW_HARDCODED_STAGE2"):
                         issues.append(
-                            f"[ILLEGAL_ALLOW_NO_OVERLAYS_OVERRIDE] Dòng {node.lineno}: "
-                            f"`ALLOW_NO_OVERLAYS` chỉ được phép cấu hình trong Stage 1!"
+                            f"[ILLEGAL_{tgt.id}_OVERRIDE] Dòng {node.lineno}: "
+                            f"`{tgt.id}` chỉ được phép cấu hình trong Stage 1!"
                         )
     except SyntaxError:
         pass
@@ -136,10 +148,47 @@ def scan_cell_antipatterns(
                     f"(dễ sai đơn vị 10^6 lần trên Pandas 2.x/3.x)."
                 )
 
+    # 6. Stage 2 Modular Condition Guard (cấm gán cứng điều kiện trong Stage 2)
+    if stage_num == 2 and (not _ALLOW_HARDCODED_STAGE2):
+        has_sim_or_sig = ("simulate_bar_signals" in raw_cell) or ("bar_sig" in raw_cell)
+        if has_sim_or_sig:
+            uses_modular_sig = ("eval_cond" in raw_cell) and ("parse_cond" in raw_cell)
+            if not uses_modular_sig:
+                issues.append(
+                    "[STAGE2_NOT_MODULAR] Stage 2 đang gán cứng điều kiện vào lệnh mà không dùng `ea_core.signals` "
+                    "(`eval_cond` + `parse_cond`). Hãy chuyển các điều kiện sang Enum input `#@param` "
+                    "(hoặc nếu chiến lược quá đặc thù thì bật `ALLOW_HARDCODED_STAGE2 = True` trong Stage 1)."
+                )
+
+            has_cond_dropdown = False
+            for line in raw_cell.splitlines():
+                if "#@param" in line and "[" in line:
+                    if any(f'"{tok}"' in line or f"'{tok}'" in line for tok in _COND_ENUM_TOKENS):
+                        has_cond_dropdown = True
+                        break
+            if not has_cond_dropdown:
+                issues.append(
+                    "[STAGE2_MISSING_COND_PARAMS] Stage 2 thiếu dropdown `#@param` tùy chọn điều kiện "
+                    "(ví dụ `EMA_BUY_COND = \"ABOVE\" #@param [\"OFF\", \"ABOVE\", \"BELOW\", \"CROSS_UP\", \"CROSS_DOWN\", ...]`)."
+                )
+
+            if tree is not None:
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Call):
+                        fn_name = (
+                            node.func.id if isinstance(node.func, ast.Name)
+                            else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+                        )
+                        if fn_name == "parse_cond" and node.args:
+                            arg0 = node.args[0]
+                            if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                                if arg0.value.strip().upper() != "OFF":
+                                    issues.append(
+                                        f"[STAGE2_HARDCODED_COND_STR] Dòng {node.lineno}: Không được gán cứng "
+                                        f"`parse_cond(\"{arg0.value}\")` — hãy truyền biến `#@param` (vd `parse_cond(EMA_BUY_COND)`)."
+                                    )
+
     return issues
-
-
-_ALLOW_NO_OVERLAYS = False
 
 
 def normalize_chart_overlays(overlays: Any) -> List[Dict[str, Any]]:
@@ -271,26 +320,33 @@ def enable_changelog_guard(
     strict: bool = False,
     enable_static_guard: bool = True,
     allow_no_overlays: bool = False,
+    allow_hardcoded_stage2: bool = False,
 ) -> None:
     """
     Chốt bảo vệ toàn cục kích hoạt từ Stage 1 (IPython pre_run_cell + post_run_cell):
     - `allow_no_overlays` (mặc định False): CHỈ được cấu hình tại Stage 1.
+    - `allow_hardcoded_stage2` (mặc định False): CHỈ được cấu hình tại Stage 1.
     - pre_run_cell:
         1) Quét tĩnh AST chặn hardcode `assert len(...) == <số>`, sai tên notebook,
-           Look-Ahead `side='right'`, lỗi Pandas ms, và cấm override `ALLOW_NO_OVERLAYS`.
+           Look-Ahead `side='right'`, lỗi Pandas ms, cấm override cờ Stage 1,
+           và bắt buộc Stage 2 dùng `ea_core.signals` + dropdown `#@param`.
         2) Nếu là cell Stage 6 Release (`run_stage6_standard` / `run_stage6_release`),
            kiểm tra `CHART_OVERLAYS` ngay trước khi chạy để không tốn thời gian vẽ ảnh trống.
     - post_run_cell: Kiểm tra mọi cell `#@title Stage <số>` phải gọi `append_stage_changelog`
       (hoặc `run_stage6_standard` / `# skip append_stage_changelog`).
     """
-    global _CHANGELOG_GUARD_REGISTERED, _ALLOW_NO_OVERLAYS
+    global _CHANGELOG_GUARD_REGISTERED, _ALLOW_NO_OVERLAYS, _ALLOW_HARDCODED_STAGE2
     _ALLOW_NO_OVERLAYS = bool(allow_no_overlays)
+    _ALLOW_HARDCODED_STAGE2 = bool(allow_hardcoded_stage2)
 
     ip = get_ipython()
     if ip is None:
         return
     if _CHANGELOG_GUARD_REGISTERED:
-        print(f"✅ Stage 1 Guards cập nhật cấu hình (ALLOW_NO_OVERLAYS={_ALLOW_NO_OVERLAYS}).")
+        print(
+            f"✅ Stage 1 Guards cập nhật cấu hình "
+            f"(ALLOW_NO_OVERLAYS={_ALLOW_NO_OVERLAYS}, ALLOW_HARDCODED_STAGE2={_ALLOW_HARDCODED_STAGE2})."
+        )
         return
 
     stage_re = re.compile(stage_pattern, re.IGNORECASE | re.MULTILINE)

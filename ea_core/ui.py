@@ -5,7 +5,7 @@ import datetime
 import json
 import os
 import uuid
-from typing import Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 import numpy as np
 import pandas as pd
 
@@ -437,3 +437,117 @@ def append_stage_changelog(
     if show_saved_msg:
         print(f"✅ Updated Changelog:\n  - {html_path}")
     return html_path
+
+
+def handle_stage2_json_config(
+    ns: dict,
+    cfg_keys: Sequence[str],
+    *,
+    config_action: str = "RUN_FORM",
+    config_name: str = "AUTO",
+    config_dir: Optional[str] = None,
+    name_builder: Optional[Callable[[dict, str], str]] = None,
+) -> Dict[str, Any]:
+    """
+    Hàm chuẩn dùng chung cho mọi Stage 2: Quản lý Export/Import cấu hình JSON trên Google Drive
+    (chống ghi đè bằng hậu tố _v2, tự đặt tên theo hash 6 ký tự, hỗ trợ Dropdown widget trên Colab).
+    """
+    import glob
+    import hashlib
+
+    proj = str(ns.get("PROJECT_NAME") or ns.get("EA_NAME") or "EA_Project")
+    if not config_dir:
+        if ns.get("PROJECT_DIR"):
+            config_dir = os.path.join(str(ns["PROJECT_DIR"]), "configs")
+        elif os.path.exists("/content/drive/MyDrive"):
+            config_dir = f"/content/drive/MyDrive/EA_Reports/{proj}/configs"
+        else:
+            config_dir = f"/content/EA_Reports/{proj}/configs"
+    os.makedirs(config_dir, exist_ok=True)
+    ns["CONFIG_DIR"] = config_dir
+
+    keys = list(cfg_keys)
+
+    def _list_presets():
+        return [os.path.splitext(os.path.basename(p))[0] for p in sorted(glob.glob(os.path.join(config_dir, "*.json")))]
+
+    def _default_name(cfg: dict, tf: str) -> str:
+        raw = json.dumps(cfg, sort_keys=True, ensure_ascii=False)
+        h6 = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:6]
+        rr = cfg.get("TP_RR", "")
+        return f"{tf}_RR{rr}_{h6}" if rr != "" else f"{tf}_{h6}"
+
+    def _apply_preset(name: str):
+        path = os.path.join(config_dir, f"{name}.json")
+        with open(path, "r", encoding="utf-8") as _f:
+            data = json.load(_f)
+        for k, v in data.items():
+            if k in keys:
+                ns[k] = v
+        return data, path
+
+    tf_tag = str(ns.get("TARGET_TF", "M5"))
+    raw_name = str(config_name or "AUTO").strip().replace(" ", "_")
+    saved_list = _list_presets()
+    action = str(config_action or "RUN_FORM").strip().upper()
+    active_cfg = {k: ns.get(k) for k in keys}
+    used_path = None
+
+    if action == "EXPORT_JSON":
+        auto_fn = name_builder or _default_name
+        final_name = auto_fn(active_cfg, tf_tag) if (not raw_name or raw_name.upper() == "AUTO") else raw_name
+        cfg_path = os.path.join(config_dir, f"{final_name}.json")
+        if os.path.exists(cfg_path):
+            with open(cfg_path, "r", encoding="utf-8") as _f:
+                old_data = json.load(_f)
+            if old_data == active_cfg:
+                print(f"ℹ️ [EXPORT SKIP] Cấu hình giống hệt file đã có → {cfg_path}")
+            else:
+                ver = 2
+                while os.path.exists(os.path.join(config_dir, f"{final_name}_v{ver}.json")):
+                    ver += 1
+                final_name = f"{final_name}_v{ver}"
+                cfg_path = os.path.join(config_dir, f"{final_name}.json")
+                with open(cfg_path, "w", encoding="utf-8") as _f:
+                    json.dump(active_cfg, _f, indent=2, ensure_ascii=False)
+                print(f"📤 [EXPORT NEW] Đã tạo file mới (tránh ghi đè) → {cfg_path}")
+        else:
+            with open(cfg_path, "w", encoding="utf-8") as _f:
+                json.dump(active_cfg, _f, indent=2, ensure_ascii=False)
+            print(f"📤 [EXPORT OK] Đã lưu {len(active_cfg)} tham số → {cfg_path}")
+        used_path = cfg_path
+        saved_list = _list_presets()
+
+    elif action == "IMPORT_JSON":
+        if not saved_list:
+            raise FileNotFoundError(f"Chưa có file JSON nào trong {config_dir}")
+        if raw_name and raw_name.upper() != "AUTO" and raw_name in saved_list:
+            active_cfg, used_path = _apply_preset(raw_name)
+            print(f"📥 [IMPORT OK] Đã nạp {len(active_cfg)} tham số từ {used_path}")
+        else:
+            try:
+                import ipywidgets as widgets
+                from IPython.display import clear_output
+
+                dd = widgets.Dropdown(options=saved_list, value=saved_list[-1], description="Chọn preset:", layout=widgets.Layout(width="460px"))
+                btn = widgets.Button(description="📥 Nạp vào RAM", button_style="info")
+                out = widgets.Output()
+
+                def _on_load(_):
+                    with out:
+                        clear_output()
+                        d, p = _apply_preset(dd.value)
+                        print(f"✅ [IMPORT OK] Đã nạp {len(d)} tham số từ {p}")
+                        print(json.dumps(d, indent=2, ensure_ascii=False))
+                        print("👉 Đổi CONFIG_ACTION='RUN_FORM' hoặc gõ tên preset vào CONFIG_NAME rồi chạy lại cell.")
+
+                btn.on_click(_on_load)
+                print(f"📂 Chọn 1 trong {len(saved_list)} preset đã lưu trong {config_dir}:")
+                display(widgets.VBox([widgets.HBox([dd, btn]), out]))
+            except Exception:
+                active_cfg, used_path = _apply_preset(saved_list[-1])
+                print(f"📥 [IMPORT AUTO-LATEST] Đã nạp preset mới nhất: {used_path}")
+
+    print(f"📁 Preset hiện có ({len(saved_list)}): {saved_list}")
+    return {"config_dir": config_dir, "saved_presets": saved_list, "active_config": active_cfg, "path": used_path}
+

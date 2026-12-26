@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from enum import IntEnum
+from typing import Optional, Union
 import numpy as np
 from numba import njit
 
@@ -14,6 +15,10 @@ class Cond(IntEnum):
     EQ         = 5   # A == B
     RISING     = 6   # A[i] > A[i-1]
     FALLING    = 7   # A[i] < A[i-1]
+    ABOVE_EQ   = 8   # A >= B
+    BELOW_EQ   = 9   # A <= B
+    TOUCH_UP   = 10  # Retest Bull: (low[i] <= B[i] or low[i-1] <= B[i-1]) and A[i] > B[i]
+    TOUCH_DOWN = 11  # Retest Bear: (high[i] >= B[i] or high[i-1] >= B[i-1]) and A[i] < B[i]
 
 
 COND_NAME_MAP = {
@@ -25,7 +30,16 @@ COND_NAME_MAP = {
     "EQ": Cond.EQ,
     "RISING": Cond.RISING,
     "FALLING": Cond.FALLING,
+    "ABOVE_EQ": Cond.ABOVE_EQ,
+    "BELOW_EQ": Cond.BELOW_EQ,
+    "TOUCH_UP": Cond.TOUCH_UP,
+    "TOUCH_DOWN": Cond.TOUCH_DOWN,
 }
+
+STANDARD_COND_OPTIONS = [
+    "OFF", "ABOVE", "BELOW", "CROSS_UP", "CROSS_DOWN",
+    "ABOVE_EQ", "BELOW_EQ", "RISING", "FALLING", "TOUCH_UP", "TOUCH_DOWN",
+]
 
 
 def parse_cond(mode) -> int:
@@ -35,8 +49,15 @@ def parse_cond(mode) -> int:
 
 
 @njit(cache=False)
-def eval_cond(a: np.ndarray, b: np.ndarray, mode: int) -> np.ndarray:
-    """Đánh giá 1 điều kiện Enum giữa 2 mảng float64 (a, b), trả về mảng bool."""
+def _eval_cond_numba(
+    a: np.ndarray,
+    b: np.ndarray,
+    mode: int,
+    low: np.ndarray,
+    high: np.ndarray,
+    has_lh: bool,
+) -> np.ndarray:
+    """Core Numba kernel đánh giá 1 điều kiện Enum giữa 2 mảng float64 (a, b)."""
     n = len(a)
     out = np.zeros(n, dtype=np.bool_)
     if mode == 0:  # OFF -> luôn True (không lọc)
@@ -54,6 +75,10 @@ def eval_cond(a: np.ndarray, b: np.ndarray, mode: int) -> np.ndarray:
             out[i] = ai < bi
         elif mode == 5:  # EQ
             out[i] = abs(ai - bi) < 1e-9
+        elif mode == 8:  # ABOVE_EQ
+            out[i] = ai >= bi
+        elif mode == 9:  # BELOW_EQ
+            out[i] = ai <= bi
         elif i >= 1:
             ap = a[i - 1]
             bp = b[i - 1]
@@ -68,7 +93,38 @@ def eval_cond(a: np.ndarray, b: np.ndarray, mode: int) -> np.ndarray:
                     out[i] = (ap <= bp) and (ai > bi)
                 elif mode == 4:  # CROSS_DOWN
                     out[i] = (ap >= bp) and (ai < bi)
+                elif mode == 10:  # TOUCH_UP (Retest Bull)
+                    li = low[i] if has_lh else ai
+                    lp = low[i - 1] if has_lh else ap
+                    out[i] = (ai > bi) and ((li <= bi) or (lp <= bp))
+                elif mode == 11:  # TOUCH_DOWN (Retest Bear)
+                    hi = high[i] if has_lh else ai
+                    hp = high[i - 1] if has_lh else ap
+                    out[i] = (ai < bi) and ((hi >= bi) or (hp >= bp))
     return out
+
+
+def eval_cond(
+    a: np.ndarray,
+    b: Union[np.ndarray, float, int],
+    mode: Union[int, str],
+    low: Optional[np.ndarray] = None,
+    high: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """
+    Đánh giá 1 điều kiện Enum giữa mảng `a` và `b` (hỗ trợ cả mảng np.ndarray lẫn ngưỡng số float/int).
+    Truyền thêm `low` / `high` khi dùng `TOUCH_UP` / `TOUCH_DOWN` (Retest).
+    """
+    a_arr = np.asarray(a, dtype=np.float64)
+    if np.ndim(b) == 0:
+        b_arr = np.full(len(a_arr), float(b), dtype=np.float64)
+    else:
+        b_arr = np.asarray(b, dtype=np.float64)
+    m_int = parse_cond(mode)
+    has_lh = (low is not None) and (high is not None)
+    low_arr = np.asarray(low, dtype=np.float64) if has_lh else a_arr
+    high_arr = np.asarray(high, dtype=np.float64) if has_lh else a_arr
+    return _eval_cond_numba(a_arr, b_arr, m_int, low_arr, high_arr, has_lh)
 
 
 @njit(cache=False)
