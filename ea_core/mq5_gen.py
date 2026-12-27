@@ -141,8 +141,12 @@ void ManageOpenPosition(bool isNewBar)
    {{
       g_virtSL       = 0.0;
       g_initRiskDist = 0.0;
+      EAQ_DrawVirtSLLine("EAQ_OV_", 0.0, false);
       return;
    }}
+
+   if(InpDrawIndicators)
+      EAQ_DrawVirtSLLine("EAQ_OV_", g_virtSL, true);
 
    if(!EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin))
       return;
@@ -161,6 +165,7 @@ void ManageOpenPosition(bool isNewBar)
       {{
          g_virtSL       = 0.0;
          g_initRiskDist = 0.0;
+         EAQ_DrawVirtSLLine("EAQ_OV_", 0.0, false);
          return;
       }}
    }}
@@ -259,6 +264,10 @@ input double        InpPipSize         = {pip_size:.4g};    // Pip Size (XAUUSD 
 input long          InpMagicNumber     = {magic}; // Magic Number
 input int           InpSlippagePoints  = {slippage};     // Max Deviation (points)
 
+//--- Visual Dashboard & On-Chart Indicators (Live / Visual Tester)
+input bool          InpShowDashboard   = true;   // Show On-Chart Pro Dashboard
+input bool          InpDrawIndicators  = true;   // Auto-Draw Strategy Indicators on Chart
+
 //--- 1:1 Diagnostic Logger (Optional)
 input string        InpDebugBarTime    = "";     // Debug Bar Time (e.g. "2026.11.02 01:15")
 input int           InpDebugPadBars    = 1;      // Debug +/- Pad Bars"""
@@ -300,6 +309,7 @@ def _gen_bbwidth_adx(ea_name: str, variant: str, symbol: str, tf_str: str, param
 #define EAQ_STRICT_WILDER_ADX
 #include <EAQuant\\RiskGuard.mqh>
 #include <EAQuant\\Indicators.mqh>
+#include <EAQuant\\Dashboard.mqh>
 
 //--- Modular Signal Conditions (MUST be input string + EAQ_ParseCond)
 input string        InpBBBuyCond       = {_mql_str(bb_buy)};   // BB Buy Condition
@@ -321,7 +331,8 @@ input int           InpWarmupBars      = {warmup};     // Warmup Bars
 
 {risk_inputs}
 
-CEAQTrade trade;
+CEAQTrade        trade;
+CEAQProDashboard g_dash;
 int       hBB  = INVALID_HANDLE;
 int       hADX = INVALID_HANDLE;
 int       hATR = INVALID_HANDLE;
@@ -354,14 +365,28 @@ int OnInit()
       Print("[ERROR] Failed to create indicator handles.");
       return INIT_FAILED;
    }}
+   if(InpDrawIndicators)
+   {{
+      EAQ_ChartAddIndicator(hBB,  0);
+      EAQ_ChartAddIndicator(hADX, 1);
+      EAQ_ChartAddIndicator(hATR, 2);
+   }}
+   g_dash.Init("EAQ_PRO_", StringFormat("{ea_name} {variant} | %s {tf_str} [Fixed %.2f]", _Symbol, InpFixedLot), InpShowDashboard);
    return INIT_SUCCEEDED;
 }}
 
 void OnDeinit(const int reason)
 {{
+   g_dash.Destroy();
+   ObjectsDeleteAll(0, "EAQ_OV_");
    if(hBB  != INVALID_HANDLE) IndicatorRelease(hBB);
    if(hADX != INVALID_HANDLE) IndicatorRelease(hADX);
    if(hATR != INVALID_HANDLE) IndicatorRelease(hATR);
+}}
+
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
+{{
+   g_dash.OnChartEvent(id, sparam);
 }}
 
 {manage_fn}
@@ -377,12 +402,11 @@ void OnTick()
    if(!isNewBar) return;
    if(iBars(_Symbol, {tf_enum}) < InpWarmupBars + InpBBWMaPeriod + InpBBWSqueezeLB + 5) return;
 
-   ulong tk = 0; ENUM_POSITION_TYPE pt; double op = 0, sl = 0, tp = 0;
-   if(EAQ_HasOpenPosition(_Symbol, InpMagicNumber, tk, pt, op, sl, tp)) return;
-
-   if(!EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin)) return;
-   if(EAQ_IsFridayCutoff(InpFriCloseMin)) return;
-   if(InpMaxDailyLoss > 0.0 && EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber) <= -InpMaxDailyLoss) return;
+   ulong tk = 0; ENUM_POSITION_TYPE pt = POSITION_TYPE_BUY; double op = 0, sl = 0, tp = 0;
+   bool hasPos = EAQ_HasOpenPosition(_Symbol, InpMagicNumber, tk, pt, op, sl, tp);
+   bool mktOK  = EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin);
+   bool friCut = EAQ_IsFridayCutoff(InpFriCloseMin);
+   double todayPnL = EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber);
 
    double bbMid1 = 0, bbUp1 = 0, bbLo1 = 0, bbMid2 = 0, bbUp2 = 0, bbLo2 = 0, bbw1 = 0, bbw2 = 0;
    bool bbwExpanding = false, recentSqueeze = false;
@@ -399,6 +423,7 @@ void OnTick()
 
    bool adxLevelOK = EAQ_EvalCond(adxBuf[0], InpADXMin, adxBuf[1], InpADXMin, g_adxMode);
    bool adxRising  = (adxBuf[0] > adxBuf[1]);
+   bool adxAllOK   = (adxLevelOK && adxRising);
 
    double o1 = iOpen(_Symbol, {tf_enum}, 1);
    double c1 = iClose(_Symbol, {tf_enum}, 1);
@@ -408,19 +433,10 @@ void OnTick()
 
    bool bbBuyOK  = EAQ_EvalCond(c1, bbUp1, c2, bbUp2, g_bbBuyMode,  l1, l2, h1, h2);
    bool bbSellOK = EAQ_EvalCond(c1, bbLo1, c2, bbLo2, g_bbSellMode, l1, l2, h1, h2);
+   bool sqzExpOK = (recentSqueeze && bbwExpanding);
 
-   bool buySig  = recentSqueeze && bbwExpanding && adxLevelOK && adxRising && bbBuyOK  && (c1 > o1);
-   bool sellSig = recentSqueeze && bbwExpanding && adxLevelOK && adxRising && bbSellOK && (c1 < o1);
-
-   if(EAQ_ShouldDebugBar(iTime(_Symbol, {tf_enum}, 1), InpDebugBarTime, InpDebugPadBars, {tf_enum}))
-   {{
-      PrintFormat("[EAQ_DBG] bar1=%s | c1=%.2f o1=%.2f | bbUp1=%.2f bbLo1=%.2f | bbw1=%.6f exp=%d sq=%d | adx1=%.2f adx2=%.2f ok=%d | buy=%d sell=%d",
-                  TimeToString(iTime(_Symbol, {tf_enum}, 1), TIME_DATE|TIME_MINUTES),
-                  c1, o1, bbUp1, bbLo1, bbw1, (int)bbwExpanding, (int)recentSqueeze,
-                  adxBuf[0], adxBuf[1], (int)(adxLevelOK && adxRising), (int)buySig, (int)sellSig);
-   }}
-
-   if(!buySig && !sellSig) return;
+   bool buySig  = sqzExpOK && adxAllOK && bbBuyOK  && (c1 > o1);
+   bool sellSig = sqzExpOK && adxAllOK && bbSellOK && (c1 < o1);
 
    double slDist = atrBuf[0] * InpSLATRMult;
    double minPriceDist = EAQ_UsdToPriceDist(_Symbol, InpFixedLot, InpMinSLUSD);
@@ -430,6 +446,43 @@ void OnTick()
 
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+
+   if(InpShowDashboard && EAQ_IsVisualChart())
+   {{
+      string stStr = friCut ? "FRI_CUTOFF" : (mktOK ? "LIVE" : "WKND_PAUSE");
+      string cfgStr = StringFormat("Config: FriCut %02d:%02d | Trail:%s", InpFriCloseMin/60, InpFriCloseMin%60, InpUseTrailing ? "ON" : "OFF");
+      string posStr = hasPos ? ((pt == POSITION_TYPE_BUY) ? "BUY" : "SELL") : "FLAT";
+      string lastStr = buySig ? "BUY_SIG" : (sellSig ? "SELL_SIG" : "SCANNING");
+      g_dash.Update(
+         InpFixedLot, InpMagicNumber, stStr, cfgStr,
+         "BUY CONDITIONS (BBW + ADX + BB_UP)",
+         StringFormat("[1]SQZ: %s | BBW:%.5f Exp:%s Sqz:%s", sqzExpOK ? "PASS" : "WAIT", bbw1, bbwExpanding ? "Y" : "N", recentSqueeze ? "Y" : "N"), sqzExpOK,
+         StringFormat("[2]ADX: %s | ADX:%.2f->%.2f (Min:%.1f)", adxAllOK ? "PASS" : "WAIT", adxBuf[1], adxBuf[0], InpADXMin), adxAllOK,
+         StringFormat("[3]BB : %s | C1:%.2f vs Up:%.2f (%s)", (bbBuyOK && c1 > o1) ? "PASS" : "WAIT", c1, bbUp1, InpBBBuyCond), (bbBuyOK && c1 > o1),
+         StringFormat("Ent %.2f | VirtSL %.2f | TP %.2f", ask, ask - slDist, ask + slDist * InpTPRR),
+         "SELL CONDITIONS (BBW + ADX + BB_LO)",
+         StringFormat("[1]SQZ: %s | BBW:%.5f Exp:%s Sqz:%s", sqzExpOK ? "PASS" : "WAIT", bbw1, bbwExpanding ? "Y" : "N", recentSqueeze ? "Y" : "N"), sqzExpOK,
+         StringFormat("[2]ADX: %s | ADX:%.2f->%.2f (Min:%.1f)", adxAllOK ? "PASS" : "WAIT", adxBuf[1], adxBuf[0], InpADXMin), adxAllOK,
+         StringFormat("[3]BB : %s | C1:%.2f vs Lo:%.2f (%s)", (bbSellOK && c1 < o1) ? "PASS" : "WAIT", c1, bbLo1, InpBBSellCond), (bbSellOK && c1 < o1),
+         StringFormat("Ent %.2f | VirtSL %.2f | TP %.2f", bid, bid + slDist, bid - slDist * InpTPRR),
+         StringFormat("Close > BB_Up(%.2f) & ADX>%.0f Rising", bbUp1, InpADXMin),
+         StringFormat("Close < BB_Lo(%.2f) & ADX>%.0f Rising", bbLo1, InpADXMin),
+         todayPnL, InpMaxDailyLoss, posStr, lastStr, atrBuf[0]
+      );
+   }}
+
+   if(hasPos || !mktOK || friCut) return;
+   if(InpMaxDailyLoss > 0.0 && todayPnL <= -InpMaxDailyLoss) return;
+
+   if(EAQ_ShouldDebugBar(iTime(_Symbol, {tf_enum}, 1), InpDebugBarTime, InpDebugPadBars, {tf_enum}))
+   {{
+      PrintFormat("[EAQ_DBG] bar1=%s | c1=%.2f o1=%.2f | bbUp1=%.2f bbLo1=%.2f | bbw1=%.6f exp=%d sq=%d | adx1=%.2f adx2=%.2f ok=%d | buy=%d sell=%d",
+                  TimeToString(iTime(_Symbol, {tf_enum}, 1), TIME_DATE|TIME_MINUTES),
+                  c1, o1, bbUp1, bbLo1, bbw1, (int)bbwExpanding, (int)recentSqueeze,
+                  adxBuf[0], adxBuf[1], (int)adxAllOK, (int)buySig, (int)sellSig);
+   }}
+
+   if(!buySig && !sellSig) return;
 
    if(buySig)
    {{
@@ -490,6 +543,7 @@ def _gen_vwap_ema_retest(ea_name: str, variant: str, symbol: str, tf_str: str, p
 #define EAQ_STRICT_WILDER_ADX
 #include <EAQuant\\RiskGuard.mqh>
 #include <EAQuant\\Indicators.mqh>
+#include <EAQuant\\Dashboard.mqh>
 
 //--- Modular Signal Conditions (input string + EAQ_ParseCond)
 input string        InpTrendBuyCond    = {_mql_str(trend_b)};    // VWAP vs EMA Buy Cond
@@ -510,7 +564,8 @@ input double        InpTPRR            = {tp_rr:.4g};    // TP Risk:Reward Ratio
 
 {risk_inputs}
 
-CEAQTrade trade;
+CEAQTrade        trade;
+CEAQProDashboard g_dash;
 int       hEMA = INVALID_HANDLE;
 int       hATR = INVALID_HANDLE;
 int       g_trBuy = 0, g_trSell = 0, g_vwBuy = 0, g_vwSell = 0, g_emBuy = 0, g_emSell = 0;
@@ -537,13 +592,26 @@ int OnInit()
    hEMA = iMA(_Symbol, {tf_enum}, InpEMAPeriod, 0, MODE_EMA, PRICE_CLOSE);
    hATR = iATR(_Symbol, {tf_enum}, InpATRPeriod);
    if(hEMA == INVALID_HANDLE || hATR == INVALID_HANDLE) return INIT_FAILED;
+   if(InpDrawIndicators)
+   {{
+      EAQ_ChartAddIndicator(hEMA, 0);
+      EAQ_ChartAddIndicator(hATR, 1);
+   }}
+   g_dash.Init("EAQ_PRO_", StringFormat("{ea_name} {variant} | %s {tf_str} [Fixed %.2f]", _Symbol, InpFixedLot), InpShowDashboard);
    return INIT_SUCCEEDED;
 }}
 
 void OnDeinit(const int reason)
 {{
+   g_dash.Destroy();
+   ObjectsDeleteAll(0, "EAQ_OV_");
    if(hEMA != INVALID_HANDLE) IndicatorRelease(hEMA);
    if(hATR != INVALID_HANDLE) IndicatorRelease(hATR);
+}}
+
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
+{{
+   g_dash.OnChartEvent(id, sparam);
 }}
 
 {manage_fn}
@@ -559,12 +627,11 @@ void OnTick()
    if(!isNewBar) return;
    if(iBars(_Symbol, {tf_enum}) < MathMax(InpEMAPeriod, InpSwingLB) + 25) return;
 
-   ulong tk = 0; ENUM_POSITION_TYPE pt; double op = 0, sl = 0, tp = 0;
-   if(EAQ_HasOpenPosition(_Symbol, InpMagicNumber, tk, pt, op, sl, tp)) return;
-
-   if(!EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin)) return;
-   if(EAQ_IsFridayCutoff(InpFriCloseMin)) return;
-   if(InpMaxDailyLoss > 0.0 && EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber) <= -InpMaxDailyLoss) return;
+   ulong tk = 0; ENUM_POSITION_TYPE pt = POSITION_TYPE_BUY; double op = 0, sl = 0, tp = 0;
+   bool hasPos = EAQ_HasOpenPosition(_Symbol, InpMagicNumber, tk, pt, op, sl, tp);
+   bool mktOK  = EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin);
+   bool friCut = EAQ_IsFridayCutoff(InpFriCloseMin);
+   double todayPnL = EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber);
 
    double emaBuf[], atrBuf[];
    ArraySetAsSeries(emaBuf, true);
@@ -582,14 +649,52 @@ void OnTick()
    double l1 = iLow(_Symbol, {tf_enum}, 1),   l2 = iLow(_Symbol, {tf_enum}, 2);
    double h1 = iHigh(_Symbol, {tf_enum}, 1),  h2 = iHigh(_Symbol, {tf_enum}, 2);
 
-   bool buySig  = volOK
-               && EAQ_EvalCond(vwap1, emaBuf[0], vwap2, emaBuf[1], g_trBuy)
-               && EAQ_EvalCond(c1, vwap1, c2, vwap2, g_vwBuy, l1, l2, h1, h2)
-               && EAQ_EvalCond(c1, emaBuf[0], c2, emaBuf[1], g_emBuy, l1, l2, h1, h2);
-   bool sellSig = volOK
-               && EAQ_EvalCond(vwap1, emaBuf[0], vwap2, emaBuf[1], g_trSell)
-               && EAQ_EvalCond(c1, vwap1, c2, vwap2, g_vwSell, l1, l2, h1, h2)
-               && EAQ_EvalCond(c1, emaBuf[0], c2, emaBuf[1], g_emSell, l1, l2, h1, h2);
+   bool trBuyOK  = EAQ_EvalCond(vwap1, emaBuf[0], vwap2, emaBuf[1], g_trBuy);
+   bool vwBuyOK  = EAQ_EvalCond(c1, vwap1, c2, vwap2, g_vwBuy, l1, l2, h1, h2);
+   bool emBuyOK  = EAQ_EvalCond(c1, emaBuf[0], c2, emaBuf[1], g_emBuy, l1, l2, h1, h2);
+   bool trSellOK = EAQ_EvalCond(vwap1, emaBuf[0], vwap2, emaBuf[1], g_trSell);
+   bool vwSellOK = EAQ_EvalCond(c1, vwap1, c2, vwap2, g_vwSell, l1, l2, h1, h2);
+   bool emSellOK = EAQ_EvalCond(c1, emaBuf[0], c2, emaBuf[1], g_emSell, l1, l2, h1, h2);
+
+   bool buySig  = volOK && trBuyOK  && vwBuyOK  && emBuyOK;
+   bool sellSig = volOK && trSellOK && vwSellOK && emSellOK;
+
+   if(InpDrawIndicators && EAQ_IsVisualChart())
+   {{
+      double vwArr[60];
+      for(int k = 0; k < 60; k++) vwArr[k] = EAQ_CalcDailyVWAP(_Symbol, {tf_enum}, k + 1);
+      EAQ_DrawCustomLine("EAQ_OV_VWAP_", _Symbol, {tf_enum}, vwArr, 60, clrGold, 2);
+   }}
+
+   if(InpShowDashboard && EAQ_IsVisualChart())
+   {{
+      double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      double atr1 = atrBuf[0];
+      string stStr = friCut ? "FRI_CUTOFF" : (mktOK ? "LIVE" : "WKND_PAUSE");
+      string cfgStr = StringFormat("Config: FriCut %02d:%02d | Trail:%s", InpFriCloseMin/60, InpFriCloseMin%60, InpUseTrailing ? "ON" : "OFF");
+      string posStr = hasPos ? ((pt == POSITION_TYPE_BUY) ? "BUY" : "SELL") : "FLAT";
+      string lastStr = buySig ? "BUY_SIG" : (sellSig ? "SELL_SIG" : "SCANNING");
+      g_dash.Update(
+         InpFixedLot, InpMagicNumber, stStr, cfgStr,
+         "BUY CONDITIONS (VWAP > EMA + RETEST)",
+         StringFormat("[1]TRD: %s | VWAP:%.2f vs EMA:%.2f", trBuyOK ? "PASS" : "WAIT", vwap1, emaBuf[0]), trBuyOK,
+         StringFormat("[2]RET: %s | C1:%.2f vs VWAP:%.2f (%s)", (vwBuyOK && emBuyOK) ? "PASS" : "WAIT", c1, vwap1, InpVWAPBuyCond), (vwBuyOK && emBuyOK),
+         StringFormat("[3]VOL: %s | Vol:%.0f > Avg:%.0f", volOK ? "PASS" : "WAIT", vol1, volMa * InpVolMult), volOK,
+         StringFormat("Ent %.2f | ATR %.2f | RR %.1f", ask, atr1, InpTPRR),
+         "SELL CONDITIONS (VWAP < EMA + RETEST)",
+         StringFormat("[1]TRD: %s | VWAP:%.2f vs EMA:%.2f", trSellOK ? "PASS" : "WAIT", vwap1, emaBuf[0]), trSellOK,
+         StringFormat("[2]RET: %s | C1:%.2f vs VWAP:%.2f (%s)", (vwSellOK && emSellOK) ? "PASS" : "WAIT", c1, vwap1, InpVWAPSellCond), (vwSellOK && emSellOK),
+         StringFormat("[3]VOL: %s | Vol:%.0f > Avg:%.0f", volOK ? "PASS" : "WAIT", vol1, volMa * InpVolMult), volOK,
+         StringFormat("Ent %.2f | ATR %.2f | RR %.1f", bid, atr1, InpTPRR),
+         StringFormat("VWAP(%.2f) > EMA(%.2f) & Retest", vwap1, emaBuf[0]),
+         StringFormat("VWAP(%.2f) < EMA(%.2f) & Retest", vwap1, emaBuf[0]),
+         todayPnL, InpMaxDailyLoss, posStr, lastStr, atr1
+      );
+   }}
+
+   if(hasPos || !mktOK || friCut) return;
+   if(InpMaxDailyLoss > 0.0 && todayPnL <= -InpMaxDailyLoss) return;
 
    if(EAQ_ShouldDebugBar(iTime(_Symbol, {tf_enum}, 1), InpDebugBarTime, InpDebugPadBars, {tf_enum}))
    {{
@@ -666,6 +771,7 @@ def _gen_supertrend_vwap(ea_name: str, variant: str, symbol: str, tf_str: str, p
 #define EAQ_STRICT_WILDER_ADX
 #include <EAQuant\\RiskGuard.mqh>
 #include <EAQuant\\Indicators.mqh>
+#include <EAQuant\\Dashboard.mqh>
 
 input string        InpSTBuyCond       = {_mql_str(st_b)};
 input string        InpSTSellCond      = {_mql_str(st_s)};
@@ -682,7 +788,8 @@ input double        InpExtraPips       = {ex_pips:.4g};
 
 {risk_inputs}
 
-CEAQTrade trade;
+CEAQTrade        trade;
+CEAQProDashboard g_dash;
 int       hEMA = INVALID_HANDLE;
 int       g_stB = 0, g_stS = 0, g_vwB = 0, g_vwS = 0, g_emB = 0, g_emS = 0;
 datetime  g_lastBarTime = 0;
@@ -705,13 +812,24 @@ int OnInit()
    trade.ConfigureGuard(InpMaxSLUSD, InpSLOnBarClose, {tf_enum}, InpSessionStartMin, InpSessionEndMin, InpFriCloseMin, 10, true);
 
    if(InpEMAPeriod > 0)
+   {{
       hEMA = iMA(_Symbol, {tf_enum}, InpEMAPeriod, 0, MODE_EMA, PRICE_CLOSE);
+      if(InpDrawIndicators) EAQ_ChartAddIndicator(hEMA, 0);
+   }}
+   g_dash.Init("EAQ_PRO_", StringFormat("{ea_name} {variant} | %s {tf_str} [Fixed %.2f]", _Symbol, InpFixedLot), InpShowDashboard);
    return INIT_SUCCEEDED;
 }}
 
 void OnDeinit(const int reason)
 {{
+   g_dash.Destroy();
+   ObjectsDeleteAll(0, "EAQ_OV_");
    if(hEMA != INVALID_HANDLE) IndicatorRelease(hEMA);
+}}
+
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
+{{
+   g_dash.OnChartEvent(id, sparam);
 }}
 
 {manage_fn}
@@ -726,12 +844,11 @@ void OnTick()
    if(!isNewBar) return;
    if(iBars(_Symbol, {tf_enum}) < MathMax(InpEMAPeriod, InpSTPeriod) + 50) return;
 
-   ulong tk = 0; ENUM_POSITION_TYPE pt; double op = 0, sl = 0, tp = 0;
-   if(EAQ_HasOpenPosition(_Symbol, InpMagicNumber, tk, pt, op, sl, tp)) return;
-
-   if(!EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin)) return;
-   if(EAQ_IsFridayCutoff(InpFriCloseMin)) return;
-   if(InpMaxDailyLoss > 0.0 && EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber) <= -InpMaxDailyLoss) return;
+   ulong tk = 0; ENUM_POSITION_TYPE pt = POSITION_TYPE_BUY; double op = 0, sl = 0, tp = 0;
+   bool hasPos = EAQ_HasOpenPosition(_Symbol, InpMagicNumber, tk, pt, op, sl, tp);
+   bool mktOK  = EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin);
+   bool friCut = EAQ_IsFridayCutoff(InpFriCloseMin);
+   double todayPnL = EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber);
 
    double st1 = 0, st2 = 0; int dir1 = 0, dir2 = 0;
    if(!EAQ_CalcSupertrend(_Symbol, {tf_enum}, InpSTPeriod, InpSTMult, false, 1, st1, dir1)) return;
@@ -748,8 +865,57 @@ void OnTick()
    }}
 
    double c1 = iClose(_Symbol, {tf_enum}, 1), c2 = iClose(_Symbol, {tf_enum}, 2);
-   bool buySig  = (dir1 == 1)  && EAQ_EvalCond(c1, st1, c2, st2, g_stB) && EAQ_EvalCond(c1, vwap1, c2, vwap2, g_vwB) && EAQ_EvalCond(c1, ema1, c2, ema2, g_emB);
-   bool sellSig = (dir1 == -1) && EAQ_EvalCond(c1, st1, c2, st2, g_stS) && EAQ_EvalCond(c1, vwap1, c2, vwap2, g_vwS) && EAQ_EvalCond(c1, ema1, c2, ema2, g_emS);
+   bool stBuyOK  = (dir1 == 1)  && EAQ_EvalCond(c1, st1, c2, st2, g_stB);
+   bool vwBuyOK  = EAQ_EvalCond(c1, vwap1, c2, vwap2, g_vwB);
+   bool emBuyOK  = EAQ_EvalCond(c1, ema1, c2, ema2, g_emB);
+   bool stSellOK = (dir1 == -1) && EAQ_EvalCond(c1, st1, c2, st2, g_stS);
+   bool vwSellOK = EAQ_EvalCond(c1, vwap1, c2, vwap2, g_vwS);
+   bool emSellOK = EAQ_EvalCond(c1, ema1, c2, ema2, g_emS);
+
+   bool buySig  = stBuyOK  && vwBuyOK  && emBuyOK;
+   bool sellSig = stSellOK && vwSellOK && emSellOK;
+
+   if(InpDrawIndicators && EAQ_IsVisualChart())
+   {{
+      double stArr[50], vwArr[50];
+      int    sdArr[50];
+      for(int k = 0; k < 50; k++)
+      {{
+         EAQ_CalcSupertrend(_Symbol, {tf_enum}, InpSTPeriod, InpSTMult, false, k + 1, stArr[k], sdArr[k], 80);
+         vwArr[k] = EAQ_CalcDailyVWAP(_Symbol, {tf_enum}, k + 1);
+      }}
+      EAQ_DrawSupertrendOverlay("EAQ_OV_ST_", _Symbol, {tf_enum}, stArr, sdArr, 50, clrLimeGreen, clrTomato, 2);
+      EAQ_DrawCustomLine("EAQ_OV_VWAP_", _Symbol, {tf_enum}, vwArr, 50, clrGold, 2);
+   }}
+
+   if(InpShowDashboard && EAQ_IsVisualChart())
+   {{
+      double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      string stStr = friCut ? "FRI_CUTOFF" : (mktOK ? "LIVE" : "WKND_PAUSE");
+      string cfgStr = StringFormat("Config: FriCut %02d:%02d | Trail:%s", InpFriCloseMin/60, InpFriCloseMin%60, InpUseTrailing ? "ON" : "OFF");
+      string posStr = hasPos ? ((pt == POSITION_TYPE_BUY) ? "BUY" : "SELL") : "FLAT";
+      string lastStr = buySig ? "BUY_SIG" : (sellSig ? "SELL_SIG" : "SCANNING");
+      g_dash.Update(
+         InpFixedLot, InpMagicNumber, stStr, cfgStr,
+         "BUY CONDITIONS (ST BULL + VWAP + EMA)",
+         StringFormat("[1]ST  : %s | Now:%s(%.2f) C1:%.2f", stBuyOK ? "PASS" : "WAIT", (dir1 > 0) ? "BULL" : "BEAR", st1, c1), stBuyOK,
+         StringFormat("[2]VWAP: %s | C1:%.2f vs VWAP:%.2f", vwBuyOK ? "PASS" : "WAIT", c1, vwap1), vwBuyOK,
+         StringFormat("[3]EMA : %s | C1:%.2f vs EMA:%.2f", emBuyOK ? "PASS" : "WAIT", c1, ema1), emBuyOK,
+         StringFormat("Ent %.2f | VirtSL %.2f | RR %.1f", ask, st1 - InpExtraPips * InpPipSize, InpTPRR),
+         "SELL CONDITIONS (ST BEAR + VWAP + EMA)",
+         StringFormat("[1]ST  : %s | Now:%s(%.2f) C1:%.2f", stSellOK ? "PASS" : "WAIT", (dir1 > 0) ? "BULL" : "BEAR", st1, c1), stSellOK,
+         StringFormat("[2]VWAP: %s | C1:%.2f vs VWAP:%.2f", vwSellOK ? "PASS" : "WAIT", c1, vwap1), vwSellOK,
+         StringFormat("[3]EMA : %s | C1:%.2f vs EMA:%.2f", emSellOK ? "PASS" : "WAIT", c1, ema1), emSellOK,
+         StringFormat("Ent %.2f | VirtSL %.2f | RR %.1f", bid, st1 + InpExtraPips * InpPipSize, InpTPRR),
+         StringFormat("Giu ST_BULL(%.2f) & C1 > VWAP(%.2f)", st1, vwap1),
+         StringFormat("Chuyen ST_BEAR(%.2f) & C1 < VWAP(%.2f)", st1, vwap1),
+         todayPnL, InpMaxDailyLoss, posStr, lastStr, MathAbs(c1 - st1)
+      );
+   }}
+
+   if(hasPos || !mktOK || friCut) return;
+   if(InpMaxDailyLoss > 0.0 && todayPnL <= -InpMaxDailyLoss) return;
    if(!buySig && !sellSig) return;
 
    double extra  = InpExtraPips * InpPipSize;
@@ -803,7 +969,8 @@ def _gen_hybrid(
         "inptraildistr", "inptrailsteppips", "inpfixedlot", "inpminslusd",
         "inpmaxslusd", "inpmaxdailyloss", "inpsessionstartmin", "inpsessionendmin",
         "inpfriclosemin", "inpslonbarclose", "inppipsize", "inpmagicnumber",
-        "inpslippagepoints", "inpdebugbartime", "inpdebugpadbars", "inptprr",
+        "inpslippagepoints", "inpshowdashboard", "inpdrawindicators",
+        "inpdebugbartime", "inpdebugpadbars", "inptprr",
     }
     extra_inputs: List[str] = []
     cond_inits: List[str] = []
@@ -847,6 +1014,7 @@ def _gen_hybrid(
 #define EAQ_STRICT_WILDER_ADX
 #include <EAQuant\\RiskGuard.mqh>
 #include <EAQuant\\Indicators.mqh>
+#include <EAQuant\\Dashboard.mqh>
 
 //--- Strategy Inputs (Synced from Colab .set / params)
 {chr(10).join(extra_inputs) if extra_inputs else "// (No extra strategy inputs)"}
@@ -854,7 +1022,8 @@ input double        InpTPRR            = {tp_rr:.4g};    // TP Risk:Reward Ratio
 
 {risk_inputs}
 
-CEAQTrade trade;
+CEAQTrade        trade;
+CEAQProDashboard g_dash;
 datetime  g_lastBarTime = 0;
 double    g_virtSL       = 0.0;
 double    g_initRiskDist = 0.0;
@@ -865,10 +1034,20 @@ int OnInit()
    trade.SetExpertMagicNumber(InpMagicNumber);
    trade.SetDeviationInPoints(InpSlippagePoints);
    trade.ConfigureGuard(InpMaxSLUSD, InpSLOnBarClose, {tf_enum}, InpSessionStartMin, InpSessionEndMin, InpFriCloseMin, 10, true);
+   g_dash.Init("EAQ_PRO_", StringFormat("{ea_name} {variant} | %s {tf_str} [Fixed %.2f]", _Symbol, InpFixedLot), InpShowDashboard);
    return INIT_SUCCEEDED;
 }}
 
-void OnDeinit(const int reason) {{}}
+void OnDeinit(const int reason)
+{{
+   g_dash.Destroy();
+   ObjectsDeleteAll(0, "EAQ_OV_");
+}}
+
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
+{{
+   g_dash.OnChartEvent(id, sparam);
+}}
 
 {manage_fn}
 
