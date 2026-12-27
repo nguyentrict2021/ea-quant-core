@@ -63,11 +63,29 @@ def get_experiments_csv_path(custom_path: Optional[str] = None) -> str:
 # ---------------------------------------------------------------------------
 _ALLOW_NO_OVERLAYS = False
 _ALLOW_HARDCODED_STAGE2 = False
+_ALLOW_CUSTOM_INDICATORS = False
 DEFAULT_DATE_FROM = "2024-01-01"
 DEFAULT_DATE_TO = "2026-12-31"
 _REQUIRE_DATE_RANGE = True
 _PROJECT_DATE_FROM = DEFAULT_DATE_FROM
 _PROJECT_DATE_TO = DEFAULT_DATE_TO
+
+_INDICATOR_NAME_TOKENS = (
+    "ema", "sma", "wma", "smma", "rma", "hma", "vwap",
+    "atr", "adx", "rsi", "macd", "bband", "bollinger", "bb_mid", "bb_up", "bb_lo", "bb_std",
+    "stoch", "cci", "wpr", "obv", "mfi", "psar", "ichimoku", "supertrend",
+    "keltner", "donchian", "fractal", "momentum", "rci", "true_range", "pcr",
+)
+
+
+def list_github_indicators() -> List[str]:
+    """Liệt kê toàn bộ hàm chỉ báo chuẩn (`calc_*`) hiện có trong `ea_core.indicators` trên GitHub."""
+    try:
+        from . import indicators as _ind
+        return sorted(n for n in dir(_ind) if n.startswith("calc_") and callable(getattr(_ind, n, None)))
+    except Exception:
+        return []
+
 
 _DATE_FROM_NAMES = ("START_DATE", "DATE_FROM", "FROM_DATE", "start_date", "date_from", "from_date")
 _DATE_TO_NAMES   = ("END_DATE", "DATE_TO", "TO_DATE", "end_date", "date_to", "to_date")
@@ -225,6 +243,17 @@ _VALIDATOR_FIX_DOCS: Dict[str, str] = {
         "bar_sig[(bar_t < ts_d0_ms) | (bar_t > ts_d1_ms)] = 0\n"
         "# Sau đó mới truyền `bar_sig` vào `simulate_bar_signals(...)`!"
     ),
+    "GITHUB_INDICATOR_": (
+        "# BẮT BUỘC dùng chỉ báo chuẩn từ GitHub `ea_core.indicators` — KHÔNG tự viết hàm / rolling / ewm tính chỉ báo trên Colab!\n"
+        "import ea_core.indicators as ind\n"
+        "bb_mid, bb_up, bb_lo = ind.calc_bbands(bar_c, period=bb_period, mult=bb_std)\n"
+        "adx, pdi, mdi        = ind.calc_adx(bar_h, bar_l, bar_c, period=adx_period)\n"
+        "atr                  = ind.calc_sma_atr(bar_h, bar_l, bar_c, atr_period)  # MT5 iATR\n"
+        "ema200               = ind.calc_ema(bar_c, 200)\n"
+        "vwap                 = ind.calc_daily_vwap(bar_t, bar_h, bar_l, bar_c, bar_v)\n"
+        "# Xem toàn bộ hàm hiện có trên GitHub: print(val.list_github_indicators())\n"
+        "# Nếu chỉ báo bạn cần CHƯA CÓ trong ea_core.indicators -> DỪNG LẠI để bổ sung lên GitHub `ea-quant-core` trước!"
+    ),
 }
 
 _BASE_REF_KEY_NAMES = (
@@ -331,6 +360,7 @@ def scan_cell_antipatterns(
                     if isinstance(tgt, ast.Name) and tgt.id in (
                         "ALLOW_NO_OVERLAYS", "ALLOW_HARDCODED_STAGE2",
                         "REQUIRE_DATE_RANGE", "ALLOW_NO_DATE_RANGE",
+                        "ALLOW_CUSTOM_INDICATORS",
                     ):
                         issues.append(
                             f"[ILLEGAL_{tgt.id}_OVERRIDE] Dòng {node.lineno}: "
@@ -497,6 +527,98 @@ def scan_cell_antipatterns(
                 f"Hãy thêm `DATE_FROM`/`DATE_TO` (`#@param`) hoặc gọi `val.get_project_date_range(globals())` "
                 f"(hoặc tắt bắt buộc trong Stage 1 bằng `require_date_range=False`)."
             )
+
+    # 10. Mandatory GitHub Indicators Guard (bắt buộc dùng ea_core.indicators từ GitHub; cấm Colab tự viết hàm / rolling / ewm tính chỉ báo)
+    if (
+        tree is not None
+        and (not _ALLOW_CUSTOM_INDICATORS)
+        and stage_num is not None
+        and stage_num >= 2
+        and "# skip indicator_guard" not in raw_cell
+    ):
+        gh_inds = list_github_indicators()
+        gh_inds_l = {fn.lower(): fn for fn in gh_inds}
+        stg_lbl = stage_label or _extract_cell_stage_info(raw_cell)[1] or f"Stage {stage_num}"
+
+        def _rhs_has_attr_call(expr: ast.AST, attr_name: str) -> bool:
+            for sub in ast.walk(expr):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == attr_name:
+                    return True
+            return False
+
+        def _match_ind_token(name_str: str) -> Optional[str]:
+            nl = str(name_str or "").lower()
+            for tok in _INDICATOR_NAME_TOKENS:
+                if tok in nl:
+                    return tok
+            return None
+
+        # 10A. Cấm tự `def` hàm tính chỉ báo trên Colab (kể cả _fallback_*, calc_*, compute_*, my_*)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef):
+                fn_l = node.name.lower()
+                tok = _match_ind_token(fn_l)
+                is_ind_def = bool(
+                    tok
+                    and (
+                        fn_l.startswith(("_fallback_", "calc_", "compute_", "my_", "custom_", "get_", "build_"))
+                        or fn_l in _INDICATOR_NAME_TOKENS
+                    )
+                    and not fn_l.endswith("_signals")
+                )
+                if is_ind_def:
+                    cands = [orig for low_k, orig in gh_inds_l.items() if tok in low_k]
+                    if cands:
+                        hint = f"GitHub `ea_core.indicators` ĐÃ CÓ sẵn: `{', '.join(cands[:5])}` — hãy gọi trực tiếp thay vì tự viết!"
+                    else:
+                        hint = (
+                            f"Hàm chỉ báo `{node.name}` CHƯA CÓ trên GitHub `ea_core.indicators` — "
+                            f"hãy DỪNG LẠI để bổ sung vào repo `nguyentrict2021/ea-quant-core` trước, KHÔNG tự xây dựng trên Colab!"
+                        )
+                    issues.append(
+                        f"[GITHUB_INDICATOR_CUSTOM_DEF] Dòng {node.lineno} ({stg_lbl}): Cấm tự định nghĩa hàm tính chỉ báo `def {node.name}(...)` trên Colab! {hint}"
+                    )
+
+            # 10B. Cấm tự tính tay chỉ báo bằng pandas `.ewm(...)` hoặc `.rolling(...)`
+            elif isinstance(node, ast.Assign):
+                tgt_names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                has_ewm = _rhs_has_attr_call(node.value, "ewm")
+                has_rolling = _rhs_has_attr_call(node.value, "rolling")
+                if has_ewm:
+                    t_disp = ", ".join(tgt_names) or "biến chỉ báo"
+                    issues.append(
+                        f"[GITHUB_INDICATOR_HANDCODED] Dòng {node.lineno} ({stg_lbl}): Phát hiện tự tính `{t_disp}` bằng `.ewm(...)` trên Colab! "
+                        f"Hãy dùng `ind.calc_ema(...)` / `ind.calc_smma(...)` từ GitHub `ea_core.indicators`."
+                    )
+                elif has_rolling and tgt_names:
+                    for tn in tgt_names:
+                        tl = tn.lower()
+                        # Chỉ bắt các biến chỉ báo chuẩn (tránh false-positive trên cờ boolean kiểu recent_sq)
+                        if any(
+                            tl == p or tl.startswith(p + "_") or tl.startswith(p)
+                            for p in ("ema", "sma", "wma", "smma", "bb_mid", "bb_up", "bb_lo", "bb_std", "bbw_ma", "atr", "adx", "rsi", "macd", "vwap", "vol_sma", "vol_ma")
+                        ):
+                            tok = _match_ind_token(tl) or "sma"
+                            cands = [orig for low_k, orig in gh_inds_l.items() if tok in low_k]
+                            hint = f"Hãy dùng `{', '.join(cands[:4])}` trong GitHub `ea_core.indicators`." if cands else "Nếu chưa có trên GitHub, hãy dừng để bổ sung vào `ea_core.indicators` trước!"
+                            issues.append(
+                                f"[GITHUB_INDICATOR_HANDCODED] Dòng {node.lineno} ({stg_lbl}): Phát hiện tự tính chỉ báo `{tn}` bằng `.rolling(...)` trên Colab! {hint}"
+                            )
+                            break
+
+        # 10C. Stage 2 chạy simulation bắt buộc phải gọi ít nhất 1 chỉ báo chuẩn từ GitHub `ea_core`
+        if stage_num == 2 and (("simulate_bar_signals" in raw_cell) or ("bar_sig" in raw_cell)):
+            uses_gh_ind = (
+                "ea_core.indicators" in raw_cell
+                or "ea_core.calc_" in raw_cell
+                or bool(re.search(r"\b(ind|ea_core)\.calc_[a-z0-9_]+\s*\(", raw_cell))
+                or any(fn in raw_cell for fn in gh_inds)
+            )
+            if not uses_gh_ind:
+                issues.append(
+                    f"[GITHUB_INDICATOR_MISSING] {stg_lbl} chạy backtest nhưng không gọi chỉ báo nào từ GitHub `ea_core.indicators`! "
+                    f"Nếu chiến lược cần chỉ báo mới chưa có trên GitHub, hãy DỪNG LẠI để bổ sung vào `ea-quant-core` trước."
+                )
 
     return issues
 
@@ -807,6 +929,7 @@ def enable_changelog_guard(
     enable_static_guard: bool = True,
     allow_no_overlays: bool = False,
     allow_hardcoded_stage2: bool = False,
+    allow_custom_indicators: bool = False,
     require_date_range: Optional[bool] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
@@ -816,6 +939,8 @@ def enable_changelog_guard(
     - Bắt mọi cell `#@title ... Stage <số>` (kể cả có emoji ở đầu và bao gồm cả Stage 1!).
     - `allow_no_overlays` (mặc định False): CHỈ được cấu hình tại Stage 1.
     - `allow_hardcoded_stage2` (mặc định False): CHỈ được cấu hình tại Stage 1.
+    - `allow_custom_indicators` (mặc định False): cấm Colab tự viết hàm/rolling/ewm tính chỉ báo,
+      bắt buộc dùng hàm chuẩn từ GitHub `ea_core.indicators` (nếu thiếu sẽ dừng để bổ sung lên GitHub).
     - `require_date_range` (mặc định True): bắt buộc mọi Stage khai báo/kế thừa Từ ngày → Đến ngày;
       CHỈ được tắt tại Stage 1 (`require_date_range=False` hoặc biến `REQUIRE_DATE_RANGE = False`).
     - `date_from` / `date_to`: thiết lập khoảng ngày cho toàn project tại Stage 1
@@ -824,17 +949,19 @@ def enable_changelog_guard(
         1) Quét tĩnh AST chặn hardcode `assert len(...) == <số>`, sai tên notebook,
            Look-Ahead `side='right'`, lỗi Pandas ms, cấm override cờ Stage 1,
            bắt buộc Stage 2 dùng `ea_core.signals` + dropdown `#@param` + `audit_stage2_trades`,
-           chặn gán cứng `base_ref` ở Stage 3+, bắt buộc khoảng ngày mọi Stage, và kiểm tra biến thư mục Stage 1.
+           chặn gán cứng `base_ref` ở Stage 3+, bắt buộc khoảng ngày mọi Stage,
+           bắt buộc dùng chỉ báo từ GitHub `ea_core.indicators`, và kiểm tra biến thư mục Stage 1.
         2) Nếu là cell Stage 6 Release (`run_stage6_standard` / `run_stage6_release`),
            kiểm tra `CHART_OVERLAYS` ngay trước khi chạy.
     - post_run_cell:
         Xác minh THỰC TẾ mọi cell Stage (kể cả Stage 1) đã thực thi `append_stage_changelog(...)`,
         không dùng `df.to_html()` thô, và ghi đầy đủ 100% các bảng vừa hiển thị trên Colab.
     """
-    global _CHANGELOG_GUARD_REGISTERED, _ALLOW_NO_OVERLAYS, _ALLOW_HARDCODED_STAGE2
+    global _CHANGELOG_GUARD_REGISTERED, _ALLOW_NO_OVERLAYS, _ALLOW_HARDCODED_STAGE2, _ALLOW_CUSTOM_INDICATORS
     global _REQUIRE_DATE_RANGE, _PROJECT_DATE_FROM, _PROJECT_DATE_TO
     _ALLOW_NO_OVERLAYS = bool(allow_no_overlays)
     _ALLOW_HARDCODED_STAGE2 = bool(allow_hardcoded_stage2)
+    _ALLOW_CUSTOM_INDICATORS = bool(allow_custom_indicators)
 
     ip = get_ipython()
     ns_s1 = getattr(ip, "user_ns", None) if ip is not None else None
@@ -1012,6 +1139,7 @@ def enable_changelog_guard(
     print(
         f"✅ Stage 1 Guards đã bật{_swap_note}: AST Static Guard + Overlay Guard (ALLOW_NO_OVERLAYS={_ALLOW_NO_OVERLAYS}) "
         f"+ Stage 2 Modular & Logic Audit Guard (ALLOW_HARDCODED_STAGE2={_ALLOW_HARDCODED_STAGE2}) "
+        f"+ GitHub Indicator Guard (ALLOW_CUSTOM_INDICATORS={_ALLOW_CUSTOM_INDICATORS}) "
         f"+ Date Range Guard (REQUIRE_DATE_RANGE={_REQUIRE_DATE_RANGE}, Range={_PROJECT_DATE_FROM}→{_PROJECT_DATE_TO}) "
         f"+ Runtime Changelog Guard (Stage 1→6)."
     )
