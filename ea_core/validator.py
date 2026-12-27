@@ -62,6 +62,37 @@ def get_experiments_csv_path(custom_path: Optional[str] = None) -> str:
 # ---------------------------------------------------------------------------
 _ALLOW_NO_OVERLAYS = False
 _ALLOW_HARDCODED_STAGE2 = False
+DEFAULT_DATE_FROM = "2024-01-01"
+DEFAULT_DATE_TO = "2026-12-31"
+_REQUIRE_DATE_RANGE = True
+_PROJECT_DATE_FROM = DEFAULT_DATE_FROM
+_PROJECT_DATE_TO = DEFAULT_DATE_TO
+
+_DATE_FROM_NAMES = ("START_DATE", "DATE_FROM", "FROM_DATE", "start_date", "date_from", "from_date")
+_DATE_TO_NAMES   = ("END_DATE", "DATE_TO", "TO_DATE", "end_date", "date_to", "to_date")
+
+
+def get_project_date_range(ns: Optional[dict] = None) -> Tuple[str, str]:
+    """
+    Trả về khoảng ngày mặc định của toàn project `(date_from, date_to)`.
+    Ưu tiên: biến trong `ns` (nếu truyền) -> cấu hình Stage 1 (`_PROJECT_DATE_FROM`/`_PROJECT_DATE_TO`)
+    -> mặc định hệ thống (`2024-01-01` -> `2026-12-31`).
+    """
+    d_from = _PROJECT_DATE_FROM or DEFAULT_DATE_FROM
+    d_to = _PROJECT_DATE_TO or DEFAULT_DATE_TO
+    if isinstance(ns, dict):
+        for k in _DATE_FROM_NAMES:
+            v = str(ns.get(k, "") or "").strip()
+            if v and v.upper() != "AUTO":
+                d_from = v
+                break
+        for k in _DATE_TO_NAMES:
+            v = str(ns.get(k, "") or "").strip()
+            if v and v.upper() != "AUTO":
+                d_to = v
+                break
+    return d_from, d_to
+
 
 _COND_ENUM_TOKENS = (
     "ABOVE", "BELOW", "CROSS_UP", "CROSS_DOWN",
@@ -158,20 +189,29 @@ _VALIDATOR_FIX_DOCS: Dict[str, str] = {
         "ui.append_stage_changelog(..., inputs_dict={'num_variants': len(grid), 'base_ref': base_ref})"
     ),
     "MT5_PARITY_GUARD": (
-        "# Cách gọi chuẩn Stage 4 — Đối chiếu Colab ↔ MT5 (3 tầng: Fuzzy Match + Execution Diff + Root-Cause Summary):\n"
+        "# Cách gọi chuẩn Stage 4 — Đối chiếu Colab ↔ MT5 (3 tầng + Lọc khoảng ngày):\n"
+        "DATE_FROM = '2024-01-01'  #@param {type:'string'}\n"
+        "DATE_TO   = '2026-12-31'  #@param {type:'string'}\n"
         "parity_res = val.audit_mt5_parity(\n"
         "    colab_trades_df,\n"
         "    mt5_source='/content/drive/MyDrive/.../ReportTester.html',  # hoặc bytes / DataFrame MT5 Deals/Trades\n"
-        "    tolerance_sec=5.0,       # 5s cho tick-based, 300s cho M5 bar-based\n"
-        "    spread_est=0.25,         # ngưỡng kiểm tra PRICE_ENTRY_SHIFT (|diff| > 1.0 * spread_est)\n"
-        "    bar_sec=300.0,           # độ dài 1 nến (M5=300s) để bắt DURATION_DIFF\n"
-        "    auto_tz_offset=True,     # tự động dò lệch múi giờ Broker vs UTC\n"
-        "    min_match_rate=95.0,     # ngưỡng PASS (%)\n"
-        "    strict=False,            # bật True nếu muốn chặn pipeline khi Match Rate < min_match_rate\n"
+        "    date_from=DATE_FROM, date_to=DATE_TO, auto_clip_to_mt5_range=True,\n"
+        "    tolerance_sec=5.0, spread_est=0.25, bar_sec=300.0, auto_tz_offset=True,\n"
+        "    min_match_rate=95.0, strict=False,\n"
         ")\n"
         "# Ghi vào Changelog HTML & truyền thẳng sang Stage 6:\n"
         "# eui.append_stage_changelog(..., result_table_html=parity_res['html'])\n"
         "# s6.run_stage6_release(..., parity_html=parity_res['html'])"
+    ),
+    "MISSING_STAGE_DATE_RANGE": (
+        "# BẮT BUỘC mọi Stage khai báo hoặc kế thừa từ ngày → đến ngày (mặc định 2024-01-01 → 2026-12-31):\n"
+        "# Cách 1 — Khai báo form #@param trên Stage hiện tại:\n"
+        "DATE_FROM = '2024-01-01'  #@param {type:'string'}\n"
+        "DATE_TO   = '2026-12-31'  #@param {type:'string'}\n"
+        "# Cách 2 — Kế thừa tự động từ Stage 1 (nếu Stage 1 không chọn sẽ lấy mặc định 2024-01-01 → 2026-12-31):\n"
+        "DATE_FROM, DATE_TO = val.get_project_date_range(globals())\n"
+        "# Muốn tắt bắt buộc cho toàn project (CHỈ được cấu hình trong Stage 1):\n"
+        "# val.enable_changelog_guard(strict=STRICT_GUARD, require_date_range=False)"
     ),
 }
 
@@ -248,7 +288,10 @@ def scan_cell_antipatterns(
                         )
             elif stage_num is not None and stage_num != 1 and isinstance(node, ast.Assign):
                 for tgt in node.targets:
-                    if isinstance(tgt, ast.Name) and tgt.id in ("ALLOW_NO_OVERLAYS", "ALLOW_HARDCODED_STAGE2"):
+                    if isinstance(tgt, ast.Name) and tgt.id in (
+                        "ALLOW_NO_OVERLAYS", "ALLOW_HARDCODED_STAGE2",
+                        "REQUIRE_DATE_RANGE", "ALLOW_NO_DATE_RANGE",
+                    ):
                         issues.append(
                             f"[ILLEGAL_{tgt.id}_OVERRIDE] Dòng {node.lineno}: "
                             f"`{tgt.id}` chỉ được phép cấu hình trong Stage 1!"
@@ -400,6 +443,19 @@ def scan_cell_antipatterns(
                                         f"[HARDCODED_BASE_REF] Dòng {comp.lineno}: Đang gán cứng `is_base=(... == {comp.value!r})` "
                                         f"trong `log_experiment(...)`! Hãy so sánh với biến `base_ref` đọc động từ Stage trước / `base_history.json`."
                                     )
+
+    # 9. Mandatory Date Range Guard (tất cả Stage phải có từ ngày -> đến ngày; mặc định 2024-01-01 -> 2026-12-31; chỉ tắt được ở Stage 1)
+    if _REQUIRE_DATE_RANGE and stage_num is not None and "# skip date_range_guard" not in raw_cell:
+        has_helper = "get_project_date_range" in raw_cell
+        has_from = bool(re.search(r"\b(" + "|".join(_DATE_FROM_NAMES) + r")\b", raw_cell))
+        has_to   = bool(re.search(r"\b(" + "|".join(_DATE_TO_NAMES) + r")\b", raw_cell))
+        if not (has_helper or (has_from and has_to)):
+            issues.append(
+                f"[MISSING_STAGE_DATE_RANGE] Stage {stage_num} thiếu khoảng ngày (Từ ngày → Đến ngày)! "
+                f"Mặc định toàn project là `{_PROJECT_DATE_FROM}` → `{_PROJECT_DATE_TO}` (hoặc `2024-01-01` → `2026-12-31`). "
+                f"Hãy thêm `DATE_FROM`/`DATE_TO` (`#@param`) hoặc gọi `val.get_project_date_range(globals())` "
+                f"(hoặc tắt bắt buộc trong Stage 1 bằng `require_date_range=False`)."
+            )
 
     return issues
 
@@ -652,16 +708,24 @@ def enable_changelog_guard(
     enable_static_guard: bool = True,
     allow_no_overlays: bool = False,
     allow_hardcoded_stage2: bool = False,
+    require_date_range: Optional[bool] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
 ) -> None:
     """
     Chốt bảo vệ toàn cục kích hoạt từ Stage 1 (IPython pre_run_cell + post_run_cell):
     - Bắt mọi cell `#@title ... Stage <số>` (kể cả có emoji ở đầu và bao gồm cả Stage 1!).
     - `allow_no_overlays` (mặc định False): CHỈ được cấu hình tại Stage 1.
     - `allow_hardcoded_stage2` (mặc định False): CHỈ được cấu hình tại Stage 1.
+    - `require_date_range` (mặc định True): bắt buộc mọi Stage khai báo/kế thừa Từ ngày → Đến ngày;
+      CHỈ được tắt tại Stage 1 (`require_date_range=False` hoặc biến `REQUIRE_DATE_RANGE = False`).
+    - `date_from` / `date_to`: thiết lập khoảng ngày cho toàn project tại Stage 1
+      (nếu không chọn sẽ tự đọc `START_DATE`/`END_DATE` của Stage 1, mặc định `2024-01-01` → `2026-12-31`).
     - pre_run_cell:
         1) Quét tĩnh AST chặn hardcode `assert len(...) == <số>`, sai tên notebook,
            Look-Ahead `side='right'`, lỗi Pandas ms, cấm override cờ Stage 1,
-           bắt buộc Stage 2 dùng `ea_core.signals` + dropdown `#@param`, và kiểm tra biến thư mục Stage 1.
+           bắt buộc Stage 2 dùng `ea_core.signals` + dropdown `#@param` + `audit_stage2_trades`,
+           chặn gán cứng `base_ref` ở Stage 3+, bắt buộc khoảng ngày mọi Stage, và kiểm tra biến thư mục Stage 1.
         2) Nếu là cell Stage 6 Release (`run_stage6_standard` / `run_stage6_release`),
            kiểm tra `CHART_OVERLAYS` ngay trước khi chạy.
     - post_run_cell:
@@ -669,10 +733,26 @@ def enable_changelog_guard(
         không dùng `df.to_html()` thô, và ghi đầy đủ 100% các bảng vừa hiển thị trên Colab.
     """
     global _CHANGELOG_GUARD_REGISTERED, _ALLOW_NO_OVERLAYS, _ALLOW_HARDCODED_STAGE2
+    global _REQUIRE_DATE_RANGE, _PROJECT_DATE_FROM, _PROJECT_DATE_TO
     _ALLOW_NO_OVERLAYS = bool(allow_no_overlays)
     _ALLOW_HARDCODED_STAGE2 = bool(allow_hardcoded_stage2)
 
     ip = get_ipython()
+    ns_s1 = getattr(ip, "user_ns", None) if ip is not None else None
+
+    if require_date_range is not None:
+        _REQUIRE_DATE_RANGE = bool(require_date_range)
+    elif isinstance(ns_s1, dict) and "REQUIRE_DATE_RANGE" in ns_s1:
+        _REQUIRE_DATE_RANGE = bool(ns_s1["REQUIRE_DATE_RANGE"])
+    elif isinstance(ns_s1, dict) and "ALLOW_NO_DATE_RANGE" in ns_s1:
+        _REQUIRE_DATE_RANGE = not bool(ns_s1["ALLOW_NO_DATE_RANGE"])
+    else:
+        _REQUIRE_DATE_RANGE = True
+
+    d_from_auto, d_to_auto = get_project_date_range(ns_s1)
+    _PROJECT_DATE_FROM = str(date_from).strip() if (date_from and str(date_from).strip()) else (d_from_auto or DEFAULT_DATE_FROM)
+    _PROJECT_DATE_TO   = str(date_to).strip() if (date_to and str(date_to).strip()) else (d_to_auto or DEFAULT_DATE_TO)
+
     if ip is None:
         return
 
@@ -797,7 +877,9 @@ def enable_changelog_guard(
     _swap_note = f" (hot-swapped {_removed} old hooks)" if _removed else ""
     print(
         f"✅ Stage 1 Guards đã bật{_swap_note}: AST Static Guard + Overlay Guard (ALLOW_NO_OVERLAYS={_ALLOW_NO_OVERLAYS}) "
-        f"+ Stage 2 Modular & Logic Audit Guard (ALLOW_HARDCODED_STAGE2={_ALLOW_HARDCODED_STAGE2}) + Runtime Changelog Guard (Stage 1→6)."
+        f"+ Stage 2 Modular & Logic Audit Guard (ALLOW_HARDCODED_STAGE2={_ALLOW_HARDCODED_STAGE2}) "
+        f"+ Date Range Guard (REQUIRE_DATE_RANGE={_REQUIRE_DATE_RANGE}, Range={_PROJECT_DATE_FROM}→{_PROJECT_DATE_TO}) "
+        f"+ Runtime Changelog Guard (Stage 1→6)."
     )
 
 
@@ -2176,6 +2258,9 @@ def audit_mt5_parity(
     colab_trades_df: pd.DataFrame,
     mt5_source: Any,
     *,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    auto_clip_to_mt5_range: bool = True,
     tolerance_sec: float = 5.0,
     spread_est: float = 0.25,
     bar_sec: float = 300.0,
@@ -2193,6 +2278,8 @@ def audit_mt5_parity(
     - **Tầng 1 — Match Engine (Fuzzy Time-Window 1-1 Matching):**
       Ghép 1-1 cùng hướng trong cửa sổ `|open_time_colab - open_time_mt5| <= tolerance_sec`
       (chống lệch dây chuyền khi mất 1 lệnh), tự động dò lệch múi giờ Broker vs UTC (`auto_tz_offset=True`),
+      tự động lọc chung khoảng ngày (`date_from`/`date_to` mặc định từ Stage 1 `2024-01-01 → 2026-12-31`,
+      và `auto_clip_to_mt5_range=True` để cắt `colab_trades_df` về đúng kỳ test của MT5 nếu MT5 test ngắn hơn),
       phân loại ngay 3 rổ: `MATCHED`, `MISSED_IN_COLAB` (MT5 có, Colab không), `EXTRA_IN_COLAB` (Colab có, MT5 không).
     - **Tầng 2 — Execution Diff (trên các lệnh `MATCHED`):**
       Gắn cờ `PASS` / `WARN` / `FAIL` cho 4 nhóm lỗi cốt lõi:
@@ -2202,23 +2289,24 @@ def audit_mt5_parity(
         4. `DURATION_DIFF`: Thời gian giữ lệnh lệch quá `bar_sec` (1 nến)
     - **Tầng 3 — Root-Cause Summary:**
       Xuất báo cáo HTML Dark-Mode (`ea-ui-tbl`) gồm:
-        1. Bảng tổng quan Parity (`Match_Rate_%`, `Matched`, `Missed`, `Extra`, `Net_Diff`)
+        1. Bảng tổng quan Parity (`Date_Range`, `Match_Rate_%`, `Matched`, `Missed`, `Extra`, `Net_Diff`)
         2. Top Error Clusters kèm chẩn đoán nguyên nhân gốc (vd thiếu bù Bid/Ask spread)
         3. Top `top_n_worst` Worst Discrepancies theo `|pnl_diff|` để mở thẳng MT5 Visual Mode kiểm tra.
 
     Tham số chính:
       - `colab_trades_df`: DataFrame lệnh của Colab (từ Stage 2/3/4).
       - `mt5_source`: Đường dẫn file `.html`/`.htm` MT5 Report, `bytes` HTML, chuỗi HTML, hoặc DataFrame MT5 Deals/Trades.
+      - `date_from`, `date_to`: Khoảng ngày đối chiếu (vd `'2024-01-01'`, `'2026-12-31'`). Nếu để `None`, tự kế thừa từ Stage 1 (`get_project_date_range()`).
+      - `auto_clip_to_mt5_range`: Nếu `True` (mặc định), tự động thu hẹp `colab_trades_df` theo khoảng ngày thực tế của file MT5 để tránh `EXTRA_IN_COLAB` oan khi MT5 chỉ test 1 đoạn ngắn.
       - `tolerance_sec`: Cửa sổ khớp thời gian mở lệnh (mặc định `5.0`s cho tick-based; dùng `300.0`s cho M5 bar-based).
       - `spread_est`: Spread ước lượng theo giá (mặc định `$0.25` cho XAUUSD) để bắt `PRICE_ENTRY_SHIFT`.
       - `bar_sec`: Độ dài 1 nến tính bằng giây (M5 = `300.0`) để bắt `DURATION_DIFF`.
-      - `tz_offset_hours`: Số giờ MT5 đi trước Colab (vd `+2` hoặc `+3` nếu MT5 theo giờ Server Broker còn Colab theo UTC).
-        Để `None` kèm `auto_tz_offset=True` để tự động dò trong `-12..+12` giờ.
+      - `tz_offset_hours`: Số giờ MT5 đi trước Colab (vd `+2` hoặc `+3`). Để `None` kèm `auto_tz_offset=True` để tự động dò trong `-12..+12` giờ.
       - `min_match_rate`: Ngưỡng Match Rate (%) tối thiểu để đạt `PASS` (mặc định `95.0`).
       - `strict`: Nếu `True` và `Match_Rate < min_match_rate`, tự động `raise RuntimeError` kèm hướng dẫn sửa nhanh.
 
     Trả về `dict`:
-      `{"passed", "match_rate", "tz_offset_hours", "summary_df", "clusters_df", "worst5_df",
+      `{"passed", "match_rate", "tz_offset_hours", "date_range", "summary_df", "clusters_df", "worst5_df",
         "matched_df", "missed_in_colab_df", "extra_in_colab_df", "html"}`
     """
     from . import tick_parity as _tp
@@ -2272,7 +2360,6 @@ def audit_mt5_parity(
                 best_tz = float(off_h)
         used_tz = best_tz
 
-    m_sec = m_sec_raw - used_tz * 3600.0
     if used_tz != 0.0 and len(df_m) > 0:
         df_m = df_m.copy()
         df_m["Open_Time_Aligned"] = df_m["Open_Time_UTC"] - pd.to_timedelta(used_tz, unit="h")
@@ -2281,6 +2368,43 @@ def audit_mt5_parity(
         df_m = df_m.copy()
         df_m["Open_Time_Aligned"] = df_m["Open_Time_UTC"]
         df_m["Close_Time_Aligned"] = df_m["Close_Time_UTC"]
+
+    # Lọc khoảng ngày (Từ ngày -> Đến ngày: ưu tiên tham số truyền vào -> mặc định Stage 1 2024-01-01->2026-12-31)
+    proj_d0, proj_d1 = get_project_date_range()
+    eff_d0 = str(date_from).strip() if (date_from and str(date_from).strip()) else proj_d0
+    eff_d1 = str(date_to).strip() if (date_to and str(date_to).strip()) else proj_d1
+    ts_d0 = pd.to_datetime(eff_d0, errors="coerce")
+    ts_d1 = pd.to_datetime(eff_d1, errors="coerce")
+    if pd.notna(ts_d1) and ts_d1.hour == 0 and ts_d1.minute == 0 and ts_d1.second == 0:
+        ts_d1 = ts_d1 + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+
+    if pd.notna(ts_d0):
+        if len(df_c):
+            df_c = df_c[df_c["Open_Time_UTC"] >= ts_d0].copy()
+        if len(df_m):
+            df_m = df_m[df_m["Open_Time_Aligned"] >= ts_d0].copy()
+    if pd.notna(ts_d1):
+        if len(df_c):
+            df_c = df_c[df_c["Open_Time_UTC"] <= ts_d1].copy()
+        if len(df_m):
+            df_m = df_m[df_m["Open_Time_Aligned"] <= ts_d1].copy()
+
+    # Tự động thu hẹp Colab theo khoảng ngày thực tế của MT5 nếu MT5 test kỳ ngắn hơn
+    if auto_clip_to_mt5_range and len(df_m) > 0 and len(df_c) > 0:
+        pad = pd.Timedelta(seconds=max(float(tolerance_sec), float(bar_sec)))
+        m_min_t = df_m["Open_Time_Aligned"].min() - pad
+        m_max_t = df_m["Open_Time_Aligned"].max() + pad
+        df_c = df_c[(df_c["Open_Time_UTC"] >= m_min_t) & (df_c["Open_Time_UTC"] <= m_max_t)].copy()
+        date_range_str = f"{df_m['Open_Time_Aligned'].min().strftime('%Y-%m-%d')} → {df_m['Open_Time_Aligned'].max().strftime('%Y-%m-%d')}"
+    else:
+        date_range_str = f"{eff_d0} → {eff_d1}"
+
+    df_c = df_c.reset_index(drop=True)
+    df_m = df_m.reset_index(drop=True)
+    c_sec = (df_c["Open_Time_UTC"].astype("datetime64[ns]").astype("int64") // 1_000_000_000).to_numpy(dtype=np.float64) if len(df_c) else np.array([], dtype=np.float64)
+    c_dir = df_c["Type"].to_numpy(dtype=object) if len(df_c) else np.array([], dtype=object)
+    m_sec = (df_m["Open_Time_Aligned"].astype("datetime64[ns]").astype("int64") // 1_000_000_000).to_numpy(dtype=np.float64) if len(df_m) else np.array([], dtype=np.float64)
+    m_dir = df_m["Type"].to_numpy(dtype=object) if len(df_m) else np.array([], dtype=object)
 
     # TẦNG 1: Fuzzy Time-Window 1-1 Matching
     pairs = _greedy_fuzzy_match(c_sec, c_dir, m_sec, m_dir, tolerance_sec)
@@ -2380,6 +2504,7 @@ def audit_mt5_parity(
 
     # TẦNG 3: Root-Cause Summary
     summary_df = pd.DataFrame([{
+        "Date_Range": date_range_str,
         "Match_Rate_%": match_rate,
         "Matched": f"{n_match}/{denom}",
         "MT5_Trades": n_m,
@@ -2513,6 +2638,7 @@ def audit_mt5_parity(
         "passed": passed,
         "match_rate": match_rate,
         "tz_offset_hours": used_tz,
+        "date_range": date_range_str,
         "summary_df": summary_df,
         "clusters_df": clusters_df,
         "worst5_df": worst5_df,
