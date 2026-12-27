@@ -129,7 +129,7 @@ def detect_preset(params: Dict[str, Any], spec: Optional[Dict[str, Any]] = None)
 # ==============================================================================
 def _render_common_manage_block(tf_enum: str) -> str:
     return f"""//+------------------------------------------------------------------+
-//| Manage Open Position: FriClose + BarClose VirtSL + Optional BE   |
+//| Manage Open Position: FriClose + BarClose VirtSL + BE + Trailing |
 //| (Broker Hard Cap SL handles intrabar protection automatically)   |
 //+------------------------------------------------------------------+
 void ManageOpenPosition(bool isNewBar)
@@ -139,7 +139,8 @@ void ManageOpenPosition(bool isNewBar)
    double openPrice = 0, curSL = 0, curTP = 0;
    if(!EAQ_HasOpenPosition(_Symbol, InpMagicNumber, ticket, posType, openPrice, curSL, curTP))
    {{
-      g_virtSL = 0.0;
+      g_virtSL       = 0.0;
+      g_initRiskDist = 0.0;
       return;
    }}
 
@@ -158,29 +159,63 @@ void ManageOpenPosition(bool isNewBar)
    {{
       if(EAQ_CheckBarCloseVirtSL(trade, _Symbol, {tf_enum}, InpMagicNumber, g_virtSL, InpSessionStartMin, InpSessionEndMin))
       {{
-         g_virtSL = 0.0;
+         g_virtSL       = 0.0;
+         g_initRiskDist = 0.0;
          return;
       }}
    }}
 
+   double riskDist = (g_initRiskDist > 0.0) ? g_initRiskDist : MathAbs(openPrice - g_virtSL);
+   double bid      = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask      = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+
    // 3. Optional Break-Even (moves virtual SL & broker SL when profit >= BETriggerR)
-   if(InpBETriggerR > 0.0 && g_virtSL > 0.0)
+   if(InpBETriggerR > 0.0 && riskDist > 0.0)
    {{
-      double riskDist = MathAbs(openPrice - g_virtSL);
-      double offset   = InpBEOffsetPips * InpPipSize;
-      double bid      = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-      double ask      = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      double offset = InpBEOffsetPips * InpPipSize;
       if(posType == POSITION_TYPE_BUY && bid >= openPrice + riskDist * InpBETriggerR)
       {{
          double beSL = NormalizeDouble(openPrice + offset, _Digits);
          if(g_virtSL < beSL) g_virtSL = beSL;
-         if(curSL < beSL) trade.PositionModify(ticket, beSL, curTP);
+         if(curSL < beSL)
+         {{
+            if(trade.PositionModify(ticket, beSL, curTP)) curSL = beSL;
+         }}
       }}
       else if(posType == POSITION_TYPE_SELL && ask <= openPrice - riskDist * InpBETriggerR)
       {{
          double beSL = NormalizeDouble(openPrice - offset, _Digits);
-         if(g_virtSL > beSL) g_virtSL = beSL;
-         if(curSL == 0.0 || curSL > beSL) trade.PositionModify(ticket, beSL, curTP);
+         if(g_virtSL == 0.0 || g_virtSL > beSL) g_virtSL = beSL;
+         if(curSL == 0.0 || curSL > beSL)
+         {{
+            if(trade.PositionModify(ticket, beSL, curTP)) curSL = beSL;
+         }}
+      }}
+   }}
+
+   // 4. Optional Positive Profit Trailing Stop (Default OFF: InpUseTrailing = false)
+   if(InpUseTrailing && InpTrailStartR > 0.0 && InpTrailDistR > 0.0 && riskDist > 0.0)
+   {{
+      double tTrig = riskDist * InpTrailStartR;
+      double tDist = riskDist * InpTrailDistR;
+      double tStep = InpTrailStepPips * InpPipSize;
+      if(posType == POSITION_TYPE_BUY && (bid - openPrice) >= tTrig)
+      {{
+         double candSL = NormalizeDouble(bid - tDist, _Digits);
+         if(candSL >= openPrice && candSL >= curSL + tStep)
+         {{
+            if(g_virtSL < candSL) g_virtSL = candSL;
+            trade.PositionModify(ticket, candSL, curTP);
+         }}
+      }}
+      else if(posType == POSITION_TYPE_SELL && (openPrice - ask) >= tTrig)
+      {{
+         double candSL = NormalizeDouble(ask + tDist, _Digits);
+         if(candSL <= openPrice && (curSL == 0.0 || candSL <= curSL - tStep))
+         {{
+            if(g_virtSL == 0.0 || g_virtSL > candSL) g_virtSL = candSL;
+            trade.PositionModify(ticket, candSL, curTP);
+         }}
       }}
    }}
 }}"""
@@ -193,6 +228,10 @@ def _render_common_risk_inputs(params: Dict[str, Any], magic_default: int = 2026
     max_daily     = float(_pget(params, ("InpMaxDailyLoss", "MAX_DAILY_LOSS", "DAILY_LOSS_LIM", "daily_loss_limit"), 100.0))
     be_trig       = float(_pget(params, ("InpBETriggerR", "BE_TRIGGER_R", "be_trigger_r"), 0.0))
     be_off        = float(_pget(params, ("InpBEOffsetPips", "BE_OFFSET_PIPS", "be_offset_pips"), 0.0))
+    use_trail     = bool(_pget(params, ("InpUseTrailing", "USE_TRAILING", "use_trailing"), False))
+    trail_start_r = float(_pget(params, ("InpTrailStartR", "TRAIL_START_R", "trail_start_r"), 1.5))
+    trail_dist_r  = float(_pget(params, ("InpTrailDistR", "TRAIL_DIST_R", "trail_dist_r"), 1.0))
+    trail_step    = float(_pget(params, ("InpTrailStepPips", "TRAIL_STEP_PIPS", "trail_step_pips"), 1.0))
     sess_start    = int(_pget(params, ("InpSessionStartMin", "SESS_START_MIN", "session_start_min"), 65))
     sess_end      = int(_pget(params, ("InpSessionEndMin", "SESS_END_MIN", "session_end_min"), 1435))
     fri_close     = int(_pget(params, ("InpFriCloseMin", "FRI_CLOSE_MIN", "fri_close_min"), 1320))
@@ -201,9 +240,13 @@ def _render_common_risk_inputs(params: Dict[str, Any], magic_default: int = 2026
     magic         = int(_pget(params, ("InpMagicNumber", "MAGIC"), magic_default))
     slippage      = int(_pget(params, ("InpSlippagePoints", "SLIPPAGE"), 30))
 
-    return f"""//--- Break-Even & Risk Management (1:1 Colab Parity)
+    return f"""//--- Break-Even, Trailing & Risk Management (1:1 Colab Parity)
 input double        InpBETriggerR      = {be_trig:.2f};    // BE Trigger (R, 0=Off)
 input double        InpBEOffsetPips    = {be_off:.2f};    // BE Offset (pips)
+input bool          InpUseTrailing     = {_mql_bool(use_trail)};  // Positive Profit Trailing (Default OFF)
+input double        InpTrailStartR     = {trail_start_r:.2f};    // Trailing Start Trigger (R)
+input double        InpTrailDistR      = {trail_dist_r:.2f};    // Trailing Stop Distance (R)
+input double        InpTrailStepPips   = {trail_step:.2f};    // Min Trailing Step (pips)
 input double        InpFixedLot        = {fixed_lot:.2f};    // Fixed Lot Size
 input double        InpMinSLUSD        = {min_sl_usd:.2f};    // Min Virtual SL Distance ($)
 input double        InpMaxSLUSD        = {max_sl_usd:.2f};   // Broker Hard SL Cap ($)
@@ -286,7 +329,8 @@ int       g_bbBuyMode  = EAQ_COND_OFF;
 int       g_bbSellMode = EAQ_COND_OFF;
 int       g_adxMode    = EAQ_COND_OFF;
 datetime  g_lastBarTime = 0;
-double    g_virtSL      = 0.0;
+double    g_virtSL       = 0.0;
+double    g_initRiskDist = 0.0;
 
 //+------------------------------------------------------------------+
 int OnInit()
@@ -394,7 +438,10 @@ void OnTick()
       double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, true, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
       double tpPrc  = NormalizeDouble(entry + slDist * InpTPRR, _Digits);
       if(trade.Buy(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
-         g_virtSL = virtSL;
+      {{
+         g_virtSL       = virtSL;
+         g_initRiskDist = slDist;
+      }}
    }}
    else if(sellSig)
    {{
@@ -403,7 +450,10 @@ void OnTick()
       double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, false, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
       double tpPrc  = NormalizeDouble(entry - slDist * InpTPRR, _Digits);
       if(trade.Sell(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
-         g_virtSL = virtSL;
+      {{
+         g_virtSL       = virtSL;
+         g_initRiskDist = slDist;
+      }}
    }}
 }}
 """
@@ -465,7 +515,8 @@ int       hEMA = INVALID_HANDLE;
 int       hATR = INVALID_HANDLE;
 int       g_trBuy = 0, g_trSell = 0, g_vwBuy = 0, g_vwSell = 0, g_emBuy = 0, g_emSell = 0;
 datetime  g_lastBarTime = 0;
-double    g_virtSL      = 0.0;
+double    g_virtSL       = 0.0;
+double    g_initRiskDist = 0.0;
 
 //+------------------------------------------------------------------+
 int OnInit()
@@ -565,7 +616,10 @@ void OnTick()
       double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, true, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
       double tpPrc  = NormalizeDouble(entry + slDist * InpTPRR, _Digits);
       if(trade.Buy(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
-         g_virtSL = virtSL;
+      {{
+         g_virtSL       = virtSL;
+         g_initRiskDist = slDist;
+      }}
    }}
    else if(sellSig)
    {{
@@ -574,7 +628,10 @@ void OnTick()
       double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, false, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
       double tpPrc  = NormalizeDouble(entry - slDist * InpTPRR, _Digits);
       if(trade.Sell(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
-         g_virtSL = virtSL;
+      {{
+         g_virtSL       = virtSL;
+         g_initRiskDist = slDist;
+      }}
    }}
 }}
 """
@@ -629,7 +686,8 @@ CEAQTrade trade;
 int       hEMA = INVALID_HANDLE;
 int       g_stB = 0, g_stS = 0, g_vwB = 0, g_vwS = 0, g_emB = 0, g_emS = 0;
 datetime  g_lastBarTime = 0;
-double    g_virtSL      = 0.0;
+double    g_virtSL       = 0.0;
+double    g_initRiskDist = 0.0;
 
 int OnInit()
 {{
@@ -711,7 +769,10 @@ void OnTick()
       double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, true, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
       double tpPrc  = NormalizeDouble(entry + slDist * InpTPRR, _Digits);
       if(trade.Buy(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
-         g_virtSL = virtSL;
+      {{
+         g_virtSL       = virtSL;
+         g_initRiskDist = slDist;
+      }}
    }}
    else
    {{
@@ -719,7 +780,10 @@ void OnTick()
       double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, false, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
       double tpPrc  = NormalizeDouble(entry - slDist * InpTPRR, _Digits);
       if(trade.Sell(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
-         g_virtSL = virtSL;
+      {{
+         g_virtSL       = virtSL;
+         g_initRiskDist = slDist;
+      }}
    }}
 }}
 """
@@ -735,7 +799,8 @@ def _gen_hybrid(
 ) -> str:
     tf_enum = _mql_tf(tf_str)
     reserved = {
-        "inpbetriggerr", "inpbeoffsetpips", "inpfixedlot", "inpminslusd",
+        "inpbetriggerr", "inpbeoffsetpips", "inpusetrailing", "inptrailstartr",
+        "inptraildistr", "inptrailsteppips", "inpfixedlot", "inpminslusd",
         "inpmaxslusd", "inpmaxdailyloss", "inpsessionstartmin", "inpsessionendmin",
         "inpfriclosemin", "inpslonbarclose", "inppipsize", "inpmagicnumber",
         "inpslippagepoints", "inpdebugbartime", "inpdebugpadbars", "inptprr",
@@ -791,7 +856,8 @@ input double        InpTPRR            = {tp_rr:.4g};    // TP Risk:Reward Ratio
 
 CEAQTrade trade;
 datetime  g_lastBarTime = 0;
-double    g_virtSL      = 0.0;
+double    g_virtSL       = 0.0;
+double    g_initRiskDist = 0.0;
 
 int OnInit()
 {{
@@ -850,7 +916,10 @@ void OnTick()
       double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, true, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
       double tpPrc  = NormalizeDouble(entry + slDist * InpTPRR, _Digits);
       if(trade.Buy(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
-         g_virtSL = virtSL;
+      {{
+         g_virtSL       = virtSL;
+         g_initRiskDist = slDist;
+      }}
    }}
    else
    {{
@@ -859,7 +928,10 @@ void OnTick()
       double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, false, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
       double tpPrc  = NormalizeDouble(entry - slDist * InpTPRR, _Digits);
       if(trade.Sell(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
-         g_virtSL = virtSL;
+      {{
+         g_virtSL       = virtSL;
+         g_initRiskDist = slDist;
+      }}
    }}
 }}
 """

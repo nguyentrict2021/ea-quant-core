@@ -65,6 +65,10 @@ def simulate_bar_signals(
     sl_cap_mode: int = 1,
     fri_close_min: int = 1320,
     daily_loss_limit: float = 100.0,
+    use_trailing: bool = False,
+    trail_start_r: float = 1.5,
+    trail_dist_r: float = 1.0,
+    trail_step_pips: float = 1.0,
 ):
     n_ticks = len(times_ms)
     n_bars = len(bar_open_ms)
@@ -102,10 +106,12 @@ def simulate_bar_signals(
     pos_tp = 0.0
     pos_init_sl_dist = 0.0
     pos_be_done = False
+    pos_trail_active = False
     pos_lot = fixed_lot
 
     pending_bar_eval = False
     be_offset = be_offset_pips * pip_size
+    trail_step = trail_step_pips * pip_size
     base_lot_mult = 0.01 * contract_size
 
     cur_day = np.int64(-1)
@@ -135,7 +141,7 @@ def simulate_bar_signals(
         mkt_open = (dow <= 4) and (cur_min >= 65) and (cur_min < 1435)
         fri_cut = (fri_close_min > 0) and (dow == 4) and (cur_min >= fri_close_min) and (cur_min < 1435)
 
-        # 1. Per-tick BE & SL / TP / HARD_SL_CAP / Friday Pre-Close
+        # 1. Per-tick BE, Optional Positive Trailing & SL / TP / HARD_SL_CAP / Friday Pre-Close
         if pos_dir != 0 and mkt_open:
             if (not fri_cut) and be_trigger_r > 0.0 and (not pos_be_done) and pos_init_sl_dist > 0.0:
                 trig = pos_init_sl_dist * be_trigger_r
@@ -152,15 +158,32 @@ def simulate_bar_signals(
                             pos_sl = ns
                         pos_be_done = True
 
+            # Optional Positive Profit Trailing Stop (Default OFF: use_trailing=False)
+            if (not fri_cut) and use_trailing and trail_start_r > 0.0 and trail_dist_r > 0.0 and pos_init_sl_dist > 0.0:
+                t_trig = pos_init_sl_dist * trail_start_r
+                t_dist = pos_init_sl_dist * trail_dist_r
+                if pos_dir == 1:
+                    if (bid - pos_entry) >= t_trig:
+                        cand_sl = np.round((bid - t_dist) * 100.0) / 100.0
+                        if cand_sl >= pos_entry and (cand_sl >= pos_sl + trail_step):
+                            pos_sl = cand_sl
+                            pos_trail_active = True
+                else:
+                    if (pos_entry - ask) >= t_trig:
+                        cand_sl = np.round((ask + t_dist) * 100.0) / 100.0
+                        if cand_sl <= pos_entry and (pos_sl <= 0.0 or cand_sl <= pos_sl - trail_step):
+                            pos_sl = cand_sl
+                            pos_trail_active = True
+
             hit_reason = 0
             close_p = 0.0
             if fri_cut:
                 hit_reason = 8
                 close_p = bid if pos_dir == 1 else ask
             elif pos_dir == 1:
-                if (not sl_on_bar_close) or pos_be_done:
+                if (not sl_on_bar_close) or pos_be_done or pos_trail_active:
                     if pos_sl > 0.0 and bid <= pos_sl:
-                        hit_reason = 5 if pos_be_done else 1
+                        hit_reason = 9 if pos_trail_active else (5 if pos_be_done else 1)
                         close_p = bid
                     elif pos_tp > 0.0 and bid >= pos_tp:
                         hit_reason = 2
@@ -173,9 +196,9 @@ def simulate_bar_signals(
                         hit_reason = 2
                         close_p = bid
             else:
-                if (not sl_on_bar_close) or pos_be_done:
+                if (not sl_on_bar_close) or pos_be_done or pos_trail_active:
                     if pos_sl > 0.0 and ask >= pos_sl:
-                        hit_reason = 5 if pos_be_done else 1
+                        hit_reason = 9 if pos_trail_active else (5 if pos_be_done else 1)
                         close_p = ask
                     elif pos_tp > 0.0 and ask <= pos_tp:
                         hit_reason = 2
@@ -214,13 +237,14 @@ def simulate_bar_signals(
                 trade_count += 1
                 pos_dir = 0
                 pos_be_done = False
+                pos_trail_active = False
 
         # 2. Closed-bar evaluation inside open market (SL bar-close runs even outside session)
         if pending_bar_eval and mkt_open and (not fri_cut) and b >= min_warmup:
             pending_bar_eval = False
 
             # 2a. Optional SL on Bar Close (always active while market is open)
-            if sl_on_bar_close and pos_dir != 0 and (not pos_be_done) and pos_sl > 0.0:
+            if sl_on_bar_close and pos_dir != 0 and (not pos_be_done) and (not pos_trail_active) and pos_sl > 0.0:
                 c_closed = bar_closes[b - 1]
                 sl_bar_hit = (pos_dir == 1 and c_closed <= pos_sl) or (pos_dir == -1 and c_closed >= pos_sl)
                 if sl_bar_hit:
@@ -250,6 +274,7 @@ def simulate_bar_signals(
                     trade_count += 1
                     pos_dir = 0
                     pos_be_done = False
+                    pos_trail_active = False
 
             # 2b. Entry Signal from precomputed bar_sig / bar_sl_raw (active session only)
             if pos_dir == 0 and (not daily_paused) and is_in_session(ts, session_start_min, session_end_min):
@@ -283,6 +308,7 @@ def simulate_bar_signals(
                             pos_tp = tp_p
                             pos_init_sl_dist = sl_sd
                             pos_be_done = False
+                            pos_trail_active = False
                             pos_lot = lot
 
         floating = 0.0
