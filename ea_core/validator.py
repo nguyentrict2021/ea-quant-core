@@ -2766,6 +2766,7 @@ def audit_mt5_parity(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     auto_clip_to_mt5_range: bool = True,
+    auto_clip_mt5_end_exclusive: bool = True,
     tolerance_sec: float = 5.0,
     spread_est: float = 0.25,
     bar_sec: float = 300.0,
@@ -2963,6 +2964,44 @@ def audit_mt5_parity(
             df_c = df_c[df_c["Open_Time_UTC"] <= ts_d1].copy()
         if len(df_m):
             df_m = df_m[df_m["Open_Time_Aligned"] <= ts_d1].copy()
+
+    # Phát hiện bẫy MT5 Strategy Tester nửa mở [From, To): chọn To=2026-11-30 sẽ dừng lúc 00:00 (bỏ ngày 30/11)
+    end_excl_clipped = 0
+    end_excl_warn_html = ""
+    end_excl_diag = ""
+    _end_day_ref = str(mt5_meta.get("date_to") or eff_d1 or "").strip()
+    _ts_end_day = pd.to_datetime(_end_day_ref, errors="coerce")
+    if pd.notna(_ts_end_day) and len(df_m) > 0 and len(df_c) > 0:
+        _ts_end_00 = _ts_end_day.normalize()
+        _ts_end_next = _ts_end_00 + pd.Timedelta(days=1)
+        _m_max_t = df_m["Open_Time_Aligned"].max()
+        _c_end_mask = (df_c["Open_Time_UTC"] >= _ts_end_00) & (df_c["Open_Time_UTC"] < _ts_end_next)
+        _n_c_end = int(_c_end_mask.sum())
+        if _m_max_t < _ts_end_00 and _n_c_end > 0:
+            end_excl_clipped = _n_c_end
+            _next_mt5_str = _ts_end_next.strftime("%Y.%m.%d")
+            _end_str = _ts_end_00.strftime("%Y-%m-%d")
+            _last_m_str = _m_max_t.strftime("%Y-%m-%d %H:%M")
+            _action_note = (
+                f"Validator đã <b>tự động cắt {_n_c_end} lệnh ngày {_end_str} của Colab</b> về <code>&lt; {_end_str} 00:00:00</code> để chấm Parity 1:1 công bằng."
+                if auto_clip_mt5_end_exclusive
+                else f"Colab đang dư <b>{_n_c_end} lệnh</b> trong ngày {_end_str} (tắt auto-clip)."
+            )
+            end_excl_diag = (
+                f"MT5 Strategy Tester dùng khoảng nửa mở [From, To) — To={_end_str} dừng lúc 00:00 (lệnh cuối MT5: {_last_m_str}), "
+                f"bỏ qua ngày {_end_str} trong khi Colab có {_n_c_end} lệnh. Muốn MT5 chạy hết ngày {_end_str}, đặt MT5 To = {_next_mt5_str}."
+            )
+            end_excl_warn_html = (
+                f"<div style='margin:8px 0;padding:10px 14px;background:#3b2e00;border-left:4px solid #ffd740;"
+                f"border-radius:6px;color:#ffd740;font-size:12.5px;'>"
+                f"<b>⚠️ [MT5_END_DATE_EXCLUSIVE_TRAP] Lệch ngày cuối giữa MT5 và Colab ({_end_str}):</b><br>"
+                f"MT5 dùng khoảng nửa mở <code>[From, To)</code> nên chọn <code>To = {_end_str}</code> sẽ dừng lúc <code>{_end_str} 00:00</code> "
+                f"(lệnh cuối MT5: <code>{_last_m_str}</code>). {_action_note}<br>"
+                f"👉 Muốn MT5 chạy đủ cả ngày <b>{_end_str}</b>, hãy chọn <b>To = {_next_mt5_str}</b> trên MT5 Strategy Tester!"
+                f"</div>"
+            )
+            if auto_clip_mt5_end_exclusive:
+                df_c = df_c[df_c["Open_Time_UTC"] < _ts_end_00].copy()
 
     # Tự động thu hẹp Colab theo khoảng ngày thực tế của MT5 nếu MT5 test kỳ ngắn hơn
     if auto_clip_to_mt5_range and len(df_m) > 0 and len(df_c) > 0:
@@ -3220,6 +3259,14 @@ def audit_mt5_parity(
             "Root_Cause_Diagnosis": f"Có {hard_cap_exceed_cnt} lệnh MT5 lỗ vượt quá Hard Cap ${hard_sl_cap_usd:.0f} — kiểm tra lại công thức `EAQ_CalcHardCapSL` hoặc trượt giá rollover.",
         })
 
+    if end_excl_clipped > 0:
+        cluster_rows.append({
+            "Error_Cluster": "MT5_END_DATE_EXCLUSIVE_TRAP",
+            "Count": end_excl_clipped,
+            "Severity": "WARN",
+            "Root_Cause_Diagnosis": end_excl_diag,
+        })
+
     if not cluster_rows:
         cluster_rows.append({
             "Error_Cluster": "NO_SYSTEMIC_ERRORS",
@@ -3260,7 +3307,7 @@ def audit_mt5_parity(
     h_cls = _eui.render_table(clusters_df, title="🔍 Tầng 2 & 3 — Top Error Clusters & Chẩn đoán nguyên nhân gốc", pin_baseline=False, show_html=False)
     h_w5  = _eui.render_table(worst5_df, title=f"🎯 Tầng 3 — Top {int(top_n_worst)} Worst Discrepancies (Mở đúng giờ này trên MT5 Visual Mode)", pin_baseline=False, show_html=False)
     doc_block = _validator_doc_html(doc_txt) if not passed else ""
-    full_html = inputs_alert_html + intrabar_alert_html + champ_warn_html + badge_html + h_sum + h_cls + h_w5 + doc_block
+    full_html = inputs_alert_html + intrabar_alert_html + end_excl_warn_html + champ_warn_html + badge_html + h_sum + h_cls + h_w5 + doc_block
 
     if show_html:
         try:
@@ -3285,6 +3332,7 @@ def audit_mt5_parity(
         "stage3_champion": s3_champ,
         "inputs_diff_df": inputs_diff_df,
         "intrabar_sl_violations_df": intrabar_sl_df,
+        "mt5_end_exclusive_clipped": int(end_excl_clipped),
         "summary_df": summary_df,
         "clusters_df": clusters_df,
         "worst5_df": worst5_df,
