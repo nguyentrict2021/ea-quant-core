@@ -31,6 +31,7 @@ DEFAULT_EXPERIMENTS_CSV_LOCAL = "/content/EA_Quant_Experiments.csv"
 
 _CHANGELOG_GUARD_REGISTERED = False
 _LAST_STAGE2_AUDIT: Optional[Dict[str, Any]] = None
+_STAGE3_REGISTRY: Dict[str, Dict[str, Any]] = {}
 
 
 def _get_master_csv_path(ns: Optional[dict] = None) -> str:
@@ -189,15 +190,19 @@ _VALIDATOR_FIX_DOCS: Dict[str, str] = {
         "ui.append_stage_changelog(..., inputs_dict={'num_variants': len(grid), 'base_ref': base_ref})"
     ),
     "MT5_PARITY_GUARD": (
-        "# Cách gọi chuẩn Stage 4 — Đối chiếu Colab ↔ MT5 (3 tầng + Lọc khoảng ngày):\n"
+        "# Cách gọi chuẩn Stage 4 — Đối chiếu Colab ↔ MT5 (3 tầng + Tự nhận diện Setting từ MT5 HTML + Chặn lệch Inp*):\n"
         "DATE_FROM = '2024-01-01'  #@param {type:'string'}\n"
         "DATE_TO   = '2026-12-31'  #@param {type:'string'}\n"
+        "# (Tùy chọn) Tự nhận diện Variant trong Stage 3..3G từ file MT5 HTML trước khi chạy Colab:\n"
+        "# meta = tp.parse_mt5_html_meta(mt5_bytes)\n"
+        "# det  = val.match_mt5_inputs_to_stage3(meta['inputs'], ea_name=PROJECT_NAME)\n"
         "parity_res = val.audit_mt5_parity(\n"
         "    colab_trades_df,\n"
         "    mt5_source='/content/drive/MyDrive/.../ReportTester.html',  # hoặc bytes / DataFrame MT5 Deals/Trades\n"
+        "    colab_params=colab_p_dict, colab_variant=variant_name, ea_name=PROJECT_NAME,\n"
         "    date_from=DATE_FROM, date_to=DATE_TO, auto_clip_to_mt5_range=True,\n"
         "    tolerance_sec=5.0, spread_est=0.25, bar_sec=300.0, auto_tz_offset=True,\n"
-        "    min_match_rate=95.0, strict=False,\n"
+        "    strict_inputs=True, strict_champion=False, min_match_rate=95.0, strict=False,\n"
         ")\n"
         "# Ghi vào Changelog HTML & truyền thẳng sang Stage 6:\n"
         "# eui.append_stage_changelog(..., result_table_html=parity_res['html'])\n"
@@ -1477,6 +1482,22 @@ def log_experiment(
         merged = new_df
 
     merged.to_csv(path, index=False, encoding="utf-8-sig")
+
+    _STAGE3_REGISTRY[str(exp_id)] = {
+        "exp_id": str(exp_id),
+        "ea_name": str(ea_name),
+        "tf": str(tf),
+        "category": str(category).upper(),
+        "is_base": bool(is_base),
+        "rf": row["RF"],
+        "pf": row["PF"],
+        "net_profit": row["Net_Profit"],
+        "max_dd": row["Max_DD"],
+        "trades": row["Trades"],
+        "winrate": row["Winrate"],
+        "params": dict(params or {}),
+        "note": str(note),
+    }
     return path
 
 
@@ -2402,10 +2423,208 @@ def _greedy_fuzzy_match(
     return pairs
 
 
+def _norm_param_key(k: str) -> str:
+    s = re.sub(r"[^a-z0-9]", "", str(k or "").strip().lower())
+    if s.startswith("inp") and len(s) > 3:
+        s = s[3:]
+    return s
+
+
+def _param_vals_equal(a: Any, b: Any, tol: float = 1e-6) -> bool:
+    def _to_num_or_str(v):
+        if isinstance(v, bool):
+            return float(1.0 if v else 0.0)
+        if isinstance(v, (int, float, np.number)):
+            return float(v)
+        sv = str(v or "").strip()
+        sl = sv.lower()
+        if sl == "true":
+            return 1.0
+        if sl == "false":
+            return 0.0
+        try:
+            return float(sv)
+        except Exception:
+            return sl
+
+    va, vb = _to_num_or_str(a), _to_num_or_str(b)
+    if isinstance(va, float) and isinstance(vb, float):
+        return abs(va - vb) <= tol
+    return str(va) == str(vb)
+
+
+def _find_matching_mt5_key(colab_key: str, mt5_norm_map: Dict[str, Tuple[str, Any]]) -> Optional[Tuple[str, Any]]:
+    nk = _norm_param_key(colab_key)
+    if not nk:
+        return None
+    if nk in mt5_norm_map:
+        return mt5_norm_map[nk]
+    # Fuzzy suffix match (vd bbw_squeeze_mult <-> InpSqueezeMult, bbw_squeeze_lb <-> InpSqueezeLB)
+    for mk_norm, (mk_orig, mv) in mt5_norm_map.items():
+        if len(mk_norm) >= 5 and len(nk) >= 5 and (nk.endswith(mk_norm) or mk_norm.endswith(nk)):
+            return (mk_orig, mv)
+    return None
+
+
+def get_stage3_registry(
+    ea_name: Optional[str] = None,
+    tf: Optional[str] = None,
+    csv_path: Optional[str] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Trả về bảng đăng ký cộng dồn toàn bộ biến thể đã thử qua MỌI nhánh Stage 3..3Z (`3, 3B, 3C, ..., 3G`).
+    Gộp tự động cả bộ nhớ RAM (`_STAGE3_REGISTRY`) và file `EA_Quant_Experiments.csv` (nếu có).
+    """
+    reg: Dict[str, Dict[str, Any]] = {}
+    try:
+        df_exp = load_experiments(ea_name=ea_name, tf=tf, csv_path=csv_path)
+        if isinstance(df_exp, pd.DataFrame) and len(df_exp) > 0:
+            for _, r in df_exp.iterrows():
+                eid = str(r.get("Exp_ID", "")).strip()
+                if not eid:
+                    continue
+                try:
+                    p_obj = json.loads(str(r.get("Params_JSON", "{}") or "{}"))
+                except Exception:
+                    p_obj = {}
+                reg[eid] = {
+                    "exp_id": eid,
+                    "ea_name": str(r.get("EA_Name", "")),
+                    "tf": str(r.get("TF", "")),
+                    "category": str(r.get("Category", "")),
+                    "is_base": bool(r.get("Is_Base", False)),
+                    "rf": float(r.get("RF", 0.0) or 0.0),
+                    "pf": float(r.get("PF", 0.0) or 0.0),
+                    "net_profit": float(r.get("Net_Profit", 0.0) or 0.0),
+                    "max_dd": float(r.get("Max_DD", 0.0) or 0.0),
+                    "trades": int(r.get("Trades", 0) or 0),
+                    "winrate": float(r.get("Winrate", 0.0) or 0.0),
+                    "params": p_obj if isinstance(p_obj, dict) else {},
+                    "note": str(r.get("Note", "")),
+                }
+    except Exception:
+        pass
+
+    for eid, item in _STAGE3_REGISTRY.items():
+        if ea_name and item.get("ea_name") and str(item["ea_name"]) != str(ea_name):
+            continue
+        if tf and item.get("tf") and str(item["tf"]) != str(tf):
+            continue
+        reg[eid] = dict(item)
+    return reg
+
+
+def get_stage3_champion(
+    ea_name: Optional[str] = None,
+    tf: Optional[str] = None,
+    min_trades: int = 1,
+    csv_path: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Trả về ứng viên tốt nhất (Global Champion theo RF cao nhất, tie-break Net_Profit)
+    trên TOÀN BỘ các nhánh Stage 3..3G đã chạy.
+    """
+    reg = get_stage3_registry(ea_name=ea_name, tf=tf, csv_path=csv_path)
+    cands = [v for v in reg.values() if int(v.get("trades", 0)) >= int(min_trades)]
+    if not cands:
+        cands = list(reg.values())
+    if not cands:
+        return None
+    cands.sort(key=lambda x: (float(x.get("rf", -1e9)), float(x.get("net_profit", -1e9))), reverse=True)
+    return cands[0]
+
+
+def compare_colab_vs_mt5_inputs(
+    colab_params: Optional[Dict[str, Any]],
+    mt5_inputs: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    So sánh tham số Colab (`colab_params`) với bảng `Inputs:` (`Inp*`) đọc từ file MT5 HTML Report.
+    Trả về danh sách các tham số bị lệch: `[{"Param", "Colab_Value", "MT5_Key", "MT5_Value"}, ...]`.
+    """
+    if not colab_params or not mt5_inputs:
+        return []
+    mt5_norm_map = {_norm_param_key(k): (k, v) for k, v in mt5_inputs.items() if _norm_param_key(k)}
+    diffs: List[Dict[str, Any]] = []
+    for ck, cv in colab_params.items():
+        hit = _find_matching_mt5_key(ck, mt5_norm_map)
+        if hit is None:
+            continue
+        mk_orig, mv = hit
+        if not _param_vals_equal(cv, mv):
+            diffs.append({
+                "Param": str(ck),
+                "Colab_Value": cv,
+                "MT5_Key": str(mk_orig),
+                "MT5_Value": mv,
+            })
+    return diffs
+
+
+def match_mt5_inputs_to_stage3(
+    mt5_inputs: Optional[Dict[str, Any]],
+    *,
+    registry: Optional[Dict[str, Dict[str, Any]]] = None,
+    ea_name: Optional[str] = None,
+    tf: Optional[str] = None,
+    csv_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Tự động nhận diện file MT5 HTML Report vừa upload đang chạy cấu hình giống Variant nào nhất
+    trong toàn bộ danh sách Stage 3..3G (`get_stage3_registry`).
+    Trả về: `{"best_match", "match_pct", "matched_keys", "total_keys", "diffs", "champion"}`.
+    """
+    reg = registry if registry is not None else get_stage3_registry(ea_name=ea_name, tf=tf, csv_path=csv_path)
+    champ = get_stage3_champion(ea_name=ea_name, tf=tf, csv_path=csv_path) if registry is None else (
+        max(reg.values(), key=lambda x: (float(x.get("rf", -1e9)), float(x.get("net_profit", -1e9)))) if reg else None
+    )
+    if not mt5_inputs or not reg:
+        return {"best_match": None, "match_pct": 0.0, "matched_keys": 0, "total_keys": 0, "diffs": [], "champion": champ}
+
+    mt5_norm_map = {_norm_param_key(k): (k, v) for k, v in mt5_inputs.items() if _norm_param_key(k)}
+    scored = []
+    for eid, item in reg.items():
+        p_dict = item.get("params") or {}
+        if not p_dict:
+            continue
+        total_k, matched_k = 0, 0
+        v_diffs = []
+        for ck, cv in p_dict.items():
+            hit = _find_matching_mt5_key(ck, mt5_norm_map)
+            if hit is None:
+                continue
+            total_k += 1
+            mk_orig, mv = hit
+            if _param_vals_equal(cv, mv):
+                matched_k += 1
+            else:
+                v_diffs.append({"Param": str(ck), "Colab_Value": cv, "MT5_Key": str(mk_orig), "MT5_Value": mv})
+        if total_k > 0:
+            pct = round(100.0 * matched_k / total_k, 2)
+            scored.append((pct, matched_k, -len(v_diffs), float(item.get("rf", 0.0)), item, v_diffs, total_k))
+
+    if not scored:
+        return {"best_match": None, "match_pct": 0.0, "matched_keys": 0, "total_keys": 0, "diffs": [], "champion": champ}
+
+    scored.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
+    top = scored[0]
+    return {
+        "best_match": top[4],
+        "match_pct": top[0],
+        "matched_keys": top[1],
+        "total_keys": top[6],
+        "diffs": top[5],
+        "champion": champ,
+    }
+
+
 def audit_mt5_parity(
     colab_trades_df: pd.DataFrame,
     mt5_source: Any,
     *,
+    colab_params: Optional[Dict[str, Any]] = None,
+    colab_variant: Optional[str] = None,
+    ea_name: Optional[str] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     auto_clip_to_mt5_range: bool = True,
@@ -2415,46 +2634,36 @@ def audit_mt5_parity(
     vol_tol: float = 1e-4,
     tz_offset_hours: Optional[float] = None,
     auto_tz_offset: bool = True,
+    strict_inputs: bool = True,
+    strict_champion: bool = False,
     min_match_rate: float = 95.0,
     top_n_worst: int = 5,
     strict: bool = False,
     show_html: bool = True,
 ) -> Dict[str, Any]:
     """
-    Bộ đối chiếu Parity 3 tầng giữa Colab (`colab_trades_df`) và MT5 Strategy Tester HTML Report:
+    Bộ đối chiếu Parity 3 tầng giữa Colab (`colab_trades_df`) và MT5 Strategy Tester HTML Report,
+    tích hợp tự động nhận diện Setting `Inp*` từ file MT5 HTML & đối chiếu với Stage 3..3G Registry:
 
+    - **Tầng 0 — Setting & Champion Guard (Chống tải nhầm `.set`):**
+      - Tự đọc bảng `Inputs:` (`Inp*`) từ file MT5 HTML Report (`parse_mt5_html_meta`).
+      - So khớp với `colab_params`: nếu lệch tham số nào → **CHẶN NGAY (`[MT5_INPUTS_MISMATCH]`)** kèm bảng Diff
+        và chỉ rõ file MT5 thực chất khớp với Variant nào trong Stage 3..3G.
+      - Đối chiếu với Global Champion của Stage 3..3G (`get_stage3_champion`): nếu đang đối chiếu biến thể phụ
+        (cả Colab & MT5 khớp nhau) → **vẫn cho chạy Parity** kèm **Banner vàng nhắc nhở** (chỉ chặn nếu `strict_champion=True`).
     - **Tầng 1 — Match Engine (Fuzzy Time-Window 1-1 Matching):**
       Ghép 1-1 cùng hướng trong cửa sổ `|open_time_colab - open_time_mt5| <= tolerance_sec`
-      (chống lệch dây chuyền khi mất 1 lệnh), tự động dò lệch múi giờ Broker vs UTC (`auto_tz_offset=True`),
-      tự động lọc chung khoảng ngày (`date_from`/`date_to` mặc định từ Stage 1 `2024-01-01 → 2026-12-31`,
-      và `auto_clip_to_mt5_range=True` để cắt `colab_trades_df` về đúng kỳ test của MT5 nếu MT5 test ngắn hơn),
-      phân loại ngay 3 rổ: `MATCHED`, `MISSED_IN_COLAB` (MT5 có, Colab không), `EXTRA_IN_COLAB` (Colab có, MT5 không).
+      (chống lệch dây chuyền), tự động dò lệch múi giờ Broker vs UTC (`auto_tz_offset=True`),
+      tự động lọc chung khoảng ngày (`date_from`/`date_to` + `auto_clip_to_mt5_range=True`).
     - **Tầng 2 — Execution Diff (trên các lệnh `MATCHED`):**
-      Gắn cờ `PASS` / `WARN` / `FAIL` cho 4 nhóm lỗi cốt lõi:
-        1. `PRICE_ENTRY_SHIFT`: `|open_price_colab - open_price_mt5| > 1.0 * spread_est`
-        2. `VOLUME_MISMATCH`: `|vol_colab - vol_mt5| > vol_tol`
-        3. `EXIT_REASON_DIFF`: Khác nhóm lý do đóng (`SL` vs `TP` / `BE` / `TIME_CLOSE`)
-        4. `DURATION_DIFF`: Thời gian giữ lệnh lệch quá `bar_sec` (1 nến)
+      Gắn cờ `PASS` / `WARN` / `FAIL` cho 4 lỗi: `PRICE_ENTRY_SHIFT`, `VOLUME_MISMATCH`, `EXIT_REASON_DIFF`, `DURATION_DIFF`.
     - **Tầng 3 — Root-Cause Summary:**
-      Xuất báo cáo HTML Dark-Mode (`ea-ui-tbl`) gồm:
-        1. Bảng tổng quan Parity (`Date_Range`, `Match_Rate_%`, `Matched`, `Missed`, `Extra`, `Net_Diff`)
-        2. Top Error Clusters kèm chẩn đoán nguyên nhân gốc (vd thiếu bù Bid/Ask spread)
-        3. Top `top_n_worst` Worst Discrepancies theo `|pnl_diff|` để mở thẳng MT5 Visual Mode kiểm tra.
-
-    Tham số chính:
-      - `colab_trades_df`: DataFrame lệnh của Colab (từ Stage 2/3/4).
-      - `mt5_source`: Đường dẫn file `.html`/`.htm` MT5 Report, `bytes` HTML, chuỗi HTML, hoặc DataFrame MT5 Deals/Trades.
-      - `date_from`, `date_to`: Khoảng ngày đối chiếu (vd `'2024-01-01'`, `'2026-12-31'`). Nếu để `None`, tự kế thừa từ Stage 1 (`get_project_date_range()`).
-      - `auto_clip_to_mt5_range`: Nếu `True` (mặc định), tự động thu hẹp `colab_trades_df` theo khoảng ngày thực tế của file MT5 để tránh `EXTRA_IN_COLAB` oan khi MT5 chỉ test 1 đoạn ngắn.
-      - `tolerance_sec`: Cửa sổ khớp thời gian mở lệnh (mặc định `5.0`s cho tick-based; dùng `300.0`s cho M5 bar-based).
-      - `spread_est`: Spread ước lượng theo giá (mặc định `$0.25` cho XAUUSD) để bắt `PRICE_ENTRY_SHIFT`.
-      - `bar_sec`: Độ dài 1 nến tính bằng giây (M5 = `300.0`) để bắt `DURATION_DIFF`.
-      - `tz_offset_hours`: Số giờ MT5 đi trước Colab (vd `+2` hoặc `+3`). Để `None` kèm `auto_tz_offset=True` để tự động dò trong `-12..+12` giờ.
-      - `min_match_rate`: Ngưỡng Match Rate (%) tối thiểu để đạt `PASS` (mặc định `95.0`).
-      - `strict`: Nếu `True` và `Match_Rate < min_match_rate`, tự động `raise RuntimeError` kèm hướng dẫn sửa nhanh.
+      Xuất báo cáo HTML Dark-Mode (`ea-ui-tbl`): Tổng quan Parity, Top Error Clusters (chẩn đoán nguyên nhân gốc),
+      và Top `top_n_worst` Worst Discrepancies theo `|pnl_diff|`.
 
     Trả về `dict`:
-      `{"passed", "match_rate", "tz_offset_hours", "date_range", "summary_df", "clusters_df", "worst5_df",
+      `{"passed", "match_rate", "tz_offset_hours", "date_range", "mt5_meta", "mt5_detected_variant",
+        "stage3_champion", "inputs_diff_df", "summary_df", "clusters_df", "worst5_df",
         "matched_df", "missed_in_colab_df", "extra_in_colab_df", "html"}`
     """
     from . import tick_parity as _tp
@@ -2464,17 +2673,24 @@ def audit_mt5_parity(
 
     # 0. Nạp & chuẩn hóa nguồn MT5 (file path / bytes / HTML string / DataFrame)
     mt5_raw_df = None
+    mt5_meta: Dict[str, Any] = {"symbol": "", "timeframe": "", "date_from": "", "date_to": "", "inputs": {}}
     if isinstance(mt5_source, pd.DataFrame):
         mt5_raw_df = mt5_source.copy()
     elif isinstance(mt5_source, (bytes, bytearray)):
-        _, mt5_raw_df = _tp.parse_mt5_html_report(bytes(mt5_source))
+        raw_b = bytes(mt5_source)
+        _, mt5_raw_df = _tp.parse_mt5_html_report(raw_b)
+        mt5_meta = _tp.parse_mt5_html_meta(raw_b)
     elif isinstance(mt5_source, str):
         s_val = mt5_source.strip()
         if os.path.isfile(s_val):
             with open(s_val, "rb") as _f:
-                _, mt5_raw_df = _tp.parse_mt5_html_report(_f.read())
+                raw_b = _f.read()
+            _, mt5_raw_df = _tp.parse_mt5_html_report(raw_b)
+            mt5_meta = _tp.parse_mt5_html_meta(raw_b)
         elif "<table" in s_val.lower() or "<html" in s_val.lower():
-            _, mt5_raw_df = _tp.parse_mt5_html_report(s_val.encode("utf-8", errors="ignore"))
+            raw_b = s_val.encode("utf-8", errors="ignore")
+            _, mt5_raw_df = _tp.parse_mt5_html_report(raw_b)
+            mt5_meta = _tp.parse_mt5_html_meta(raw_b)
         else:
             raise FileNotFoundError(
                 f"⛔ [MT5_PARITY_GUARD] Không tìm thấy file MT5 HTML Report: `{s_val}`.\n\n"
@@ -2485,6 +2701,76 @@ def audit_mt5_parity(
             f"⛔ [MT5_PARITY_GUARD] `mt5_source` phải là đường dẫn file .html, bytes hoặc DataFrame (nhận {type(mt5_source).__name__}).\n\n"
             f"📖 HƯỚNG DẪN CÁCH GỌI ĐÚNG:\n{doc_txt}"
         )
+
+    # TẦNG 0: Tự nhận diện Variant từ MT5 HTML Inputs + Chặn lệch Inp* + Cảnh báo Non-Champion
+    mt5_inputs = mt5_meta.get("inputs") or {}
+    det_info = match_mt5_inputs_to_stage3(mt5_inputs, ea_name=ea_name)
+    mt5_det_var = det_info.get("best_match")
+    s3_champ = det_info.get("champion")
+    inputs_diffs = compare_colab_vs_mt5_inputs(colab_params, mt5_inputs)
+    inputs_diff_df = pd.DataFrame(inputs_diffs) if inputs_diffs else pd.DataFrame(columns=["Param", "Colab_Value", "MT5_Key", "MT5_Value"])
+
+    inputs_alert_html = ""
+    if inputs_diffs:
+        det_hint = ""
+        if mt5_det_var and det_info.get("match_pct", 0.0) >= 80.0:
+            det_hint = (
+                f" File MT5 HTML bạn upload khớp <b>{det_info['match_pct']:.0f}%</b> với biến thể "
+                f"<b>{mt5_det_var['exp_id']}</b> (RF={mt5_det_var.get('rf', 0):.2f}) trong Stage 3!"
+            )
+        h_idiff = _eui.render_table(inputs_diff_df, title="⚠️ Bảng lệch tham số Inp* (Colab vs MT5 HTML)", pin_baseline=False, show_html=False)
+        inputs_alert_html = (
+            f"<div style='margin:8px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+            f"border-radius:8px;color:#ffa198;font-size:12.5px;'>"
+            f"<b style='color:#f85149;'>⛔ [MT5_INPUTS_MISMATCH] Phát hiện {len(inputs_diffs)} tham số Inp* giữa Colab"
+            f"{f' ({colab_variant})' if colab_variant else ''} và file MT5 HTML KHÔNG KHỚP NHAU!</b>{det_hint}<br>"
+            f"So sánh 2 bộ setting khác nhau sẽ làm sai lệch Parity. Hãy kiểm tra lại file `.set` đã nạp trên MT5 hoặc chọn đúng Variant trên Colab."
+            f"{_validator_doc_html(doc_txt)}</div>"
+            + h_idiff
+        )
+        if strict_inputs:
+            if show_html:
+                try:
+                    display(HTML(inputs_alert_html))
+                except Exception:
+                    pass
+            det_short = (
+                f" (MT5 khớp {det_info['match_pct']:.0f}% với {mt5_det_var['exp_id']})"
+                if (mt5_det_var and det_info.get("match_pct", 0) >= 80) else ""
+            )
+            raise RuntimeError(
+                f"⛔ [MT5_INPUTS_MISMATCH] Lệch {len(inputs_diffs)} tham số Inp* giữa Colab"
+                f"{f' ({colab_variant})' if colab_variant else ''} và MT5 HTML{det_short}: "
+                + ", ".join(f"{d['Param']}({d['Colab_Value']} vs MT5 {d['MT5_Key']}={d['MT5_Value']})" for d in inputs_diffs[:6])
+                + f"\n\n📖 HƯỚNG DẪN CÁCH GỌI & SỬA NHANH:\n{doc_txt}"
+            )
+
+    champ_warn_html = ""
+    active_var_name = str(
+        colab_variant
+        or (mt5_det_var["exp_id"] if (mt5_det_var and det_info.get("match_pct", 0.0) >= 80.0) else "")
+    ).strip()
+    if s3_champ and active_var_name and active_var_name.lower() != str(s3_champ["exp_id"]).lower():
+        champ_msg = (
+            f"⚠️ [STAGE4_NON_CHAMPION_INFO] Đang đối chiếu Parity cho biến thể <b>{active_var_name}</b>, "
+            f"trong khi Global Champion của toàn Stage 3..3G là <b>{s3_champ['exp_id']}</b> "
+            f"(RF={s3_champ.get('rf', 0):.2f}, Net={s3_champ.get('net_profit', 0):.2f}$). "
+            f"Stage 4 vẫn tiếp tục chấm Parity 1:1 (nếu bạn lỡ tải nhầm `.set`, hãy tải lại `.set` của <b>{s3_champ['exp_id']}</b>)."
+        )
+        champ_warn_html = (
+            f"<div style='margin:8px 0;padding:8px 12px;background:#3b2e00;border-left:4px solid #ffd740;"
+            f"border-radius:6px;color:#ffd740;font-size:12.5px;'>{champ_msg}</div>"
+        )
+        if strict_champion:
+            if show_html:
+                try:
+                    display(HTML(champ_warn_html + _validator_doc_html(doc_txt)))
+                except Exception:
+                    pass
+            raise RuntimeError(
+                f"⛔ [STAGE4_NON_CHAMPION_VARIANT] Stage 4 đang dùng `{active_var_name}` thay vì Global Champion `{s3_champ['exp_id']}` (RF={s3_champ.get('rf', 0):.2f}).\n\n"
+                f"📖 HƯỚNG DẪN:\n{doc_txt}"
+            )
 
     df_m = _normalize_trades_for_parity(_tp.mt5_deals_to_trades(mt5_raw_df), label="MT5")
     df_c = _normalize_trades_for_parity(colab_trades_df, label="Colab")
@@ -2767,7 +3053,7 @@ def audit_mt5_parity(
     h_cls = _eui.render_table(clusters_df, title="🔍 Tầng 2 & 3 — Top Error Clusters & Chẩn đoán nguyên nhân gốc", pin_baseline=False, show_html=False)
     h_w5  = _eui.render_table(worst5_df, title=f"🎯 Tầng 3 — Top {int(top_n_worst)} Worst Discrepancies (Mở đúng giờ này trên MT5 Visual Mode)", pin_baseline=False, show_html=False)
     doc_block = _validator_doc_html(doc_txt) if not passed else ""
-    full_html = badge_html + h_sum + h_cls + h_w5 + doc_block
+    full_html = inputs_alert_html + champ_warn_html + badge_html + h_sum + h_cls + h_w5 + doc_block
 
     if show_html:
         try:
@@ -2787,6 +3073,10 @@ def audit_mt5_parity(
         "match_rate": match_rate,
         "tz_offset_hours": used_tz,
         "date_range": date_range_str,
+        "mt5_meta": mt5_meta,
+        "mt5_detected_variant": mt5_det_var,
+        "stage3_champion": s3_champ,
+        "inputs_diff_df": inputs_diff_df,
         "summary_df": summary_df,
         "clusters_df": clusters_df,
         "worst5_df": worst5_df,

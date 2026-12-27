@@ -450,3 +450,107 @@ def mt5_deals_to_trades(df_mt5_deals: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame(columns=cols_out)
     return pd.DataFrame(trades)[cols_out].reset_index(drop=True)
 
+
+def _decode_mt5_html(raw_bytes: bytes) -> str:
+    for enc in ("utf-16", "utf-16-le", "utf-8-sig", "utf-8", "latin-1"):
+        try:
+            t = raw_bytes.decode(enc)
+            if "<table" in t.lower() or "net profit" in t.lower() or "inputs" in t.lower():
+                return t
+        except Exception:
+            continue
+    return raw_bytes.decode("utf-8", errors="ignore")
+
+
+def _parse_scalar_val(raw_val: str):
+    s = str(raw_val or "").strip()
+    sl = s.lower()
+    if sl == "true":
+        return True
+    if sl == "false":
+        return False
+    try:
+        if re.fullmatch(r"[-+]?\d+", s):
+            return int(s)
+        if re.fullmatch(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", s):
+            return float(s)
+    except Exception:
+        pass
+    return s
+
+
+def parse_mt5_html_meta(raw_bytes: bytes) -> dict:
+    """
+    Trích xuất metadata cấu hình từ đầu file MT5 Strategy Tester HTML Report:
+      - `inputs`: dict toàn bộ tham số `Inp*` (vd {'InpBBPeriod': 20, 'InpTpRR': 3.0, ...})
+      - `symbol`: tên mã giao dịch (vd 'XAUUSD')
+      - `timeframe`: khung thời gian (vd 'M5')
+      - `date_from`, `date_to`: khoảng ngày backtest (vd '2026-11-01', '2026-11-30')
+    """
+    html_text = _decode_mt5_html(raw_bytes)
+    meta = {
+        "symbol": "",
+        "timeframe": "",
+        "date_from": "",
+        "date_to": "",
+        "inputs": {},
+    }
+
+    def _strip_tags(s: str) -> str:
+        return re.sub(r"<[^>]+>", " ", s).replace("&nbsp;", " ").strip()
+
+    # Extract Symbol
+    m_sym = re.search(r"Symbol:?\s*</td>\s*<td[^>]*>(.*?)</td>", html_text, flags=re.IGNORECASE | re.DOTALL)
+    if m_sym:
+        meta["symbol"] = _strip_tags(m_sym.group(1)).split()[0] if _strip_tags(m_sym.group(1)) else ""
+
+    # Extract Period: e.g. "M5 (2026.11.01 - 2026.11.30)"
+    m_per = re.search(r"Period:?\s*</td>\s*<td[^>]*>(.*?)</td>", html_text, flags=re.IGNORECASE | re.DOTALL)
+    if m_per:
+        per_txt = _strip_tags(m_per.group(1))
+        m_tf = re.search(r"\b(M\d+|H\d+|D1|W1|MN1)\b", per_txt, flags=re.IGNORECASE)
+        if m_tf:
+            meta["timeframe"] = m_tf.group(1).upper()
+        m_dates = re.findall(r"(\d{4})[.\-/](\d{2})[.\-/](\d{2})", per_txt)
+        if len(m_dates) >= 2:
+            meta["date_from"] = f"{m_dates[0][0]}-{m_dates[0][1]}-{m_dates[0][2]}"
+            meta["date_to"]   = f"{m_dates[1][0]}-{m_dates[1][1]}-{m_dates[1][2]}"
+
+    # Extract Inputs block (từ dòng "Inputs:" cho đến khi hết các dòng key=value)
+    inputs_dict = {}
+    rows = re.findall(r"<tr[^>]*>(.*?)</tr>", html_text, flags=re.IGNORECASE | re.DOTALL)
+    in_inputs_section = False
+    for row_html in rows:
+        cells = [_strip_tags(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", row_html, flags=re.IGNORECASE | re.DOTALL)]
+        if not cells:
+            continue
+        first_l = cells[0].lower().strip()
+        if first_l.startswith("inputs"):
+            in_inputs_section = True
+            for cell_txt in cells[1:]:
+                for m_kv in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^\r\n;]+)", cell_txt):
+                    inputs_dict[m_kv.group(1).strip()] = _parse_scalar_val(m_kv.group(2))
+            continue
+        if in_inputs_section:
+            # MT5 tiếp tục các dòng Inputs bằng ô đầu trống ("") và ô sau chứa "InpX=val"
+            if first_l and first_l not in ("", " ") and "=" not in first_l:
+                # Đã sang mục mới (vd Broker:, Currency:, Initial Deposit:...)
+                break
+            found_kv = False
+            for cell_txt in cells:
+                if "=" in cell_txt:
+                    for m_kv in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^\r\n;]+)", cell_txt):
+                        inputs_dict[m_kv.group(1).strip()] = _parse_scalar_val(m_kv.group(2))
+                        found_kv = True
+            if not found_kv and first_l:
+                break
+
+    # Fallback: nếu HTML format khác không có nhãn "Inputs:", quét trực tiếp các cặp Inp*=val
+    if not inputs_dict:
+        for m_kv in re.finditer(r"\b(Inp[A-Za-z0-9_]+)\s*=\s*([^<\r\n;]+)", html_text):
+            inputs_dict[m_kv.group(1).strip()] = _parse_scalar_val(m_kv.group(2))
+
+    meta["inputs"] = inputs_dict
+    return meta
+
+
