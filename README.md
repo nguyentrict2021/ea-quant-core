@@ -26,15 +26,19 @@ Thư viện chỉ báo định lượng **Single Source of Truth** dùng chung c
   ```bash
   node tests/test_ts_py_parity.mjs
   ```
-  3 Lớp validator
-  1. UI.py: Validator về giao diện
-  2. ai_lab.py: Validator về Meta-Labeling & ONNX
-  3. validator.py: Cơ quan Kiểm soát & Tracking duy nhất
 
-  Stage,Tên chuẩn,Nhiệm vụ duy nhất,Quy tắc
-Stage 1,Bootstrap & Data,"Nạp ea-quant-core từ GitHub, tải tick, tạo thư mục & bật Guards",Không chứa logic chiến lược
-Stage 2,BASE,"Chạy logic gốc đúng mô tả ban đầu, xuất 3 bảng + audit_stage2_trades(..., strict=True)","Cố định be_trigger_r=0.0, dùng làm mốc A_Base"
-Stage 3,A/B Lab,"Thử mọi cải tiến so với A_Base: B1 (đổi RR/SL), B2 (thêm BE/Trailing), B3 (thêm bộ lọc phiên/EMA/ADX/volume...), B4 (grid tham số)",Log mọi kết quả vào EA_Quant_Experiments.csv kèm link .set từng dòng
-Stage 4,Parity / ML (tuỳ dự án),Đối chiếu Colab–MT5 hoặc thử Meta-Labeling (LightGBM/ONNX),Chỉ chạy cho ứng viên đã thắng ở Stage 3
-Stage 5,WFO & Monte Carlo,"Kiểm định độ bền (IS/OOS, block MC 5,000 lần)",Chốt cấu hình FINAL_MQ5
-Stage 6,Release,Xuất HTML/PDF/MT5 .set & đồng bộ Drive/SQLite,Dùng ea_core.stage6.run_stage6_release(...)
+## 3 Lớp Validator
+1. **`ea_core/ui.py`:** Validator về giao diện
+2. **`ea_core/ai_lab.py`:** Validator về Meta-Labeling & ONNX
+3. **`ea_core/validator.py`:** Cơ quan Kiểm soát & Tracking duy nhất
+
+## Quy chuẩn 6 Stage Pipeline
+
+| Stage | Tên chuẩn | Nhiệm vụ duy nhất | Quy tắc |
+| :--- | :--- | :--- | :--- |
+| **Stage 1** | Bootstrap & Data | Nạp `ea-quant-core` từ GitHub, tải tick, tạo thư mục & bật Guards | Không chứa logic chiến lược |
+| **Stage 2** | BASE | Chạy logic gốc đúng mô tả ban đầu, xuất 3 bảng + `audit_stage2_trades(..., strict=True)` | Cố định `be_trigger_r=0.0`, dùng làm mốc `A_Base` |
+| **Stage 3** | A/B Lab | Thử mọi cải tiến so với `A_Base`: B1 (đổi RR/SL), B2 (thêm BE/Trailing), B3 (thêm bộ lọc phiên/EMA/ADX/volume...), B4 (grid tham số) | Log mọi kết quả vào `EA_Quant_Experiments.csv` kèm link `.set` từng dòng |
+| **Stage 4** | Parity / ML (tuỳ dự án) | Đối chiếu Colab–MT5 hoặc thử Meta-Labeling (LightGBM/ONNX) | Chỉ chạy cho ứng viên đã thắng ở Stage 3 |
+| **Stage 5** | WFO & Monte Carlo | Kiểm định độ bền (IS/OOS, block MC 5,000 lần) | Chốt cấu hình `FINAL_MQ5` |
+| **Stage 6** | Release | Xuất HTML/PDF/MT5 `.set` & đồng bộ Drive/SQLite | Dùng `ea_core.stage6.run_stage6_release(...)` |
