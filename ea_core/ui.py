@@ -782,17 +782,22 @@ def append_stage_changelog(
 
     global _LAST_CHANGELOG_WRITE
     _r_html = str(result_table_html or "")
+    _r_low = _r_html.lower()
+    _has_set_link = ('.set"' in _r_low or ".set'" in _r_low) and ("base64," in _r_low)
+    _has_mq5_link = ('.mq5"' in _r_low or ".mq5'" in _r_low) and ("base64," in _r_low)
     _LAST_CHANGELOG_WRITE = {
         "ts": datetime.datetime.now(datetime.timezone.utc).timestamp(),
         "path": os.path.abspath(html_path),
         "stage_num": int(stage_num),
         "proj_name": proj_name,
         "ea_tbl_count": _r_html.count("ea-ui-tbl"),
-        "raw_table_count": _r_html.lower().count("<table"),
+        "raw_table_count": _r_low.count("<table"),
         "matched_tbl_ids": [tid for tid in _RENDERED_TABLES_IN_CELL if tid in _r_html],
         "inputs_dict": dict(inputs_dict or {}),
         "registry_logged": reg_logged,
         "registry_db": reg_db_path,
+        "has_set_link": _has_set_link,
+        "has_mq5_link": _has_mq5_link,
     }
 
     if show_saved_msg:

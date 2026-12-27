@@ -326,6 +326,12 @@ _VALIDATOR_FIX_DOCS: Dict[str, str] = {
         "print('Champion cần xuất:', champ['exp_id'], '| RF:', champ['rf'], '| Trades:', champ['trades'], '| Params:', champ['params'])\n"
         "# Hãy chạy lại mô phỏng với `record_trades=True` bằng `champ['params']` và cập nhật `colab_trades_df` trước khi chạy Stage 6!"
     ),
+    "MISSING_SET_AND_MQ5_LINKS": (
+        "# Mọi cell Stage 2 & Stage 3 (3, 3B, 3C, 3E...) BẮT BUỘC có cột tải `.set` và `.mq5` cho từng dòng biến thể!\n"
+        "# Chỉ cần thêm cột `Set_File` bằng `eui.make_set_link(...)`, `eui.render_table(df)` sẽ TỰ ĐỘNG chèn cột `MQ5_File` (⬇️ .mq5) ngay bên cạnh:\n"
+        "row['Set_File'] = eui.make_set_link(f'{PROJECT_NAME}_{TARGET_TF}_{variant}.set', set_txt)\n"
+        "tbl_html = eui.render_table(df, title='Stage 3 ...')  # tự sinh thêm cột MQ5_File đã qua Validator!"
+    ),
 }
 
 _BASE_REF_KEY_NAMES = (
@@ -1246,6 +1252,27 @@ def enable_changelog_guard(
                     if strict:
                         raise RuntimeError(msg_sync)
 
+        # 6) Stage 2 & Stage 3 Set/MQ5 Download Columns Guard:
+        # Mọi cell Stage 2 hoặc Stage 3 (3, 3B, 3C, 3E...) bắt buộc có ít nhất 1 bảng chứa cả link `.set` và `.mq5`!
+        if stg_num in (2, 3) and "# skip set_mq5_guard" not in code:
+            ok_sm, det_sm = verify_set_and_mq5_links(last_w, stage_label=stg_label)
+            if not ok_sm:
+                doc_sm = _VALIDATOR_FIX_DOCS["MISSING_SET_AND_MQ5_LINKS"]
+                msg_sm = (
+                    f"⛔ [MISSING_SET_AND_MQ5_LINKS — {stg_label}] {det_sm}\n\n"
+                    f"📖 HƯỚNG DẪN SỬA NHANH:\n{doc_sm}"
+                )
+                display(HTML(
+                    f"<div style='margin:10px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+                    f"border-radius:6px;color:#ffa198;font-size:12.5px;font-family:Segoe UI,Arial,sans-serif;'>"
+                    f"<b style='color:#f85149;'>⛔ THIẾU CỘT DOWNLOAD .SET / .MQ5 ({stg_label})</b><br>"
+                    f"{det_sm}"
+                    f"{_validator_doc_html(doc_sm)}"
+                    f"</div>"
+                ))
+                if strict:
+                    raise RuntimeError(msg_sm)
+
     _pre_check_cell._ea_guard_tag = _GUARD_TAG
     _post_check_cell._ea_guard_tag = _GUARD_TAG
     ip.events.register("pre_run_cell", _pre_check_cell)
@@ -1843,6 +1870,33 @@ def verify_champion_trades_synced(
             f"Hãy chạy lại 1 lần `record_trades=True` cho '{exp_id}' và gán vào `colab_trades_df`."
         )
     return True, f"Khớp Global Champion '{exp_id}' ({actual_trades} lệnh, Net=${actual_net:.2f})."
+
+
+def verify_set_and_mq5_links(
+    last_write: Optional[Dict[str, Any]],
+    *,
+    stage_label: str = "Stage 3",
+) -> Tuple[bool, str]:
+    """
+    Xác minh cell Stage 2 / Stage 3 có ít nhất 1 bảng chứa cả link tải `.set` và `.mq5`
+    (kiểm tra từ metadata `_LAST_CHANGELOG_WRITE` do `eui.append_stage_changelog` ghi nhận).
+    """
+    if not isinstance(last_write, dict):
+        return False, f"{stage_label} chưa ghi Changelog HTML chứa bảng kết quả có cột .set và .mq5!"
+    has_set = bool(last_write.get("has_set_link"))
+    has_mq5 = bool(last_write.get("has_mq5_link"))
+    missing = []
+    if not has_set:
+        missing.append("cột tải `.set` (`Set_File` / `Setting`)")
+    if not has_mq5:
+        missing.append("cột tải `.mq5` (`MQ5_File`)")
+    if missing:
+        return False, (
+            f"Bảng kết quả {stage_label} đang thiếu {' và '.join(missing)}! "
+            f"Hãy thêm cột `Set_File = eui.make_set_link(...)` vào bảng tổng hợp (khi có `Set_File`, "
+            f"`eui.render_table(df)` sẽ tự động sinh thêm cột `MQ5_File` ngay bên cạnh)."
+        )
+    return True, f"{stage_label} đã có đủ cột tải `.set` và `.mq5`."
 
 
 def load_experiments(
