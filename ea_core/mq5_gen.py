@@ -899,6 +899,7 @@ def generate_mq5(
     var_clean = _sanitize_ident(variant, "Base")
     preset    = detect_preset(p, spec=spec)
 
+    is_skeleton = (preset == "hybrid") and (not str((spec or {}).get("custom_signal_mql5", "")).strip())
     if preset == "bbwidth_adx":
         code = _gen_bbwidth_adx(ea_clean, var_clean, symbol, tf, p)
     elif preset == "vwap_ema_retest":
@@ -934,6 +935,7 @@ def generate_mq5(
         "filename": filename,
         "code": code,
         "preset": preset,
+        "is_skeleton": is_skeleton,
         "audit": audit_res,
         "output_path": saved_path,
     }

@@ -56,12 +56,31 @@ def make_set_link(filename: str, text_content: str, label: str = "⬇️ .set") 
     )
 
 
-def make_mq5_link(filename: str, mq5_content: str, label: str = "⬇️ .mq5") -> str:
-    """Tạo link tải file .mq5 (base64) đã qua Validator, hiển thị ngay cạnh cột .set."""
+def make_mq5_link(
+    filename: str,
+    mq5_content: str,
+    label: Optional[str] = None,
+    *,
+    is_skeleton: bool = False,
+    tooltip: str = "",
+) -> str:
+    """Tạo link tải file .mq5 (base64) đã qua Validator, phân biệt rõ bản chạy thật (xanh) vs khung skeleton (vàng)."""
     b64 = base64.b64encode(mq5_content.encode("utf-8")).decode("ascii")
+    if is_skeleton:
+        color = "#d29922"
+        text = label or "🧩 .mq5 (skeleton)"
+        tip = tooltip or (
+            "Khung .mq5 chuẩn Validator (chưa có logic chỉ báo mới). "
+            "Bổ sung hàm vào Indicators.mqh / eui.register_mq5_spec({'custom_signal_mql5': ...}) trước khi chạy MT5."
+        )
+    else:
+        color = "#3fb950"
+        text = label or "⬇️ .mq5"
+        tip = tooltip or "File .mq5 đầy đủ (đã pass Validator) — sẵn sàng biên dịch F7 trên MT5."
+    safe_tip = tip.replace('"', "'")
     return (
-        f'<a style="color:#3fb950;font-weight:600;text-decoration:none;white-space:nowrap;" '
-        f'download="{filename}" href="data:text/plain;base64,{b64}">{label}</a>'
+        f'<a style="color:{color};font-weight:600;text-decoration:none;white-space:nowrap;" '
+        f'title="{safe_tip}" download="{filename}" href="data:text/plain;base64,{b64}">{text}</a>'
     )
 
 
@@ -146,7 +165,7 @@ def _auto_attach_mq5_column(
                 show_audit_html=False,
             )
             mq5_fn = os.path.splitext(os.path.basename(set_fn))[0] + ".mq5" if set_fn else gen["filename"]
-            mq5_cells.append(make_mq5_link(mq5_fn, gen["code"]))
+            mq5_cells.append(make_mq5_link(mq5_fn, gen["code"], is_skeleton=bool(gen.get("is_skeleton", False))))
         except Exception as exc:
             err_title = str(exc).splitlines()[0].replace('"', "'")[:180]
             mq5_cells.append(f'<span style="color:#f85149;font-weight:600;" title="{err_title}">⚠️ Audit Fail</span>')
