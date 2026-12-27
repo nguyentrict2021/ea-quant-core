@@ -157,6 +157,22 @@ _VALIDATOR_FIX_DOCS: Dict[str, str] = {
         "val.log_experiment(..., is_base=(exp_id == base_ref))\n"
         "ui.append_stage_changelog(..., inputs_dict={'num_variants': len(grid), 'base_ref': base_ref})"
     ),
+    "MT5_PARITY_GUARD": (
+        "# Cách gọi chuẩn Stage 4 — Đối chiếu Colab ↔ MT5 (3 tầng: Fuzzy Match + Execution Diff + Root-Cause Summary):\n"
+        "parity_res = val.audit_mt5_parity(\n"
+        "    colab_trades_df,\n"
+        "    mt5_source='/content/drive/MyDrive/.../ReportTester.html',  # hoặc bytes / DataFrame MT5 Deals/Trades\n"
+        "    tolerance_sec=5.0,       # 5s cho tick-based, 300s cho M5 bar-based\n"
+        "    spread_est=0.25,         # ngưỡng kiểm tra PRICE_ENTRY_SHIFT (|diff| > 1.0 * spread_est)\n"
+        "    bar_sec=300.0,           # độ dài 1 nến (M5=300s) để bắt DURATION_DIFF\n"
+        "    auto_tz_offset=True,     # tự động dò lệch múi giờ Broker vs UTC\n"
+        "    min_match_rate=95.0,     # ngưỡng PASS (%)\n"
+        "    strict=False,            # bật True nếu muốn chặn pipeline khi Match Rate < min_match_rate\n"
+        ")\n"
+        "# Ghi vào Changelog HTML & truyền thẳng sang Stage 6:\n"
+        "# eui.append_stage_changelog(..., result_table_html=parity_res['html'])\n"
+        "# s6.run_stage6_release(..., parity_html=parity_res['html'])"
+    ),
 }
 
 _BASE_REF_KEY_NAMES = (
@@ -2038,4 +2054,472 @@ def audit_stage2_trades(
         "vision_qa": vision_res,
         "html": full_html,
     }
+
+
+# ---------------------------------------------------------------------------
+# 6. STAGE 4: COLAB <-> MT5 3-LAYER PARITY VALIDATOR
+#    Tầng 1: Fuzzy Time-Window 1-1 Match Engine (MATCHED / MISSED / EXTRA)
+#    Tầng 2: Execution Diff trên MATCHED (PRICE_ENTRY_SHIFT / VOLUME / EXIT / DURATION)
+#    Tầng 3: Root-Cause Summary (Match Rate + Top Error Clusters + Top 5 Worst)
+# ---------------------------------------------------------------------------
+def _canonical_exit_group(reason: Any) -> str:
+    s = str(reason or "").strip().lower()
+    if not s or s == "nan":
+        return "OTHER"
+    if any(k in s for k in ("tp", "take profit", "target")):
+        return "TP"
+    if any(k in s for k in ("be", "breakeven", "break_even")):
+        return "BE"
+    if any(k in s for k in ("sl", "hard_cap", "hard_sl", "bar_close_sl", "stop", "so")):
+        return "SL"
+    if any(k in s for k in ("eod", "end of test", "fri", "session", "time", "close_day")):
+        return "TIME_CLOSE"
+    if "opposite" in s or "reverse" in s or "signal" in s:
+        return "OPPOSITE"
+    return "OTHER"
+
+
+def _normalize_trades_for_parity(df: pd.DataFrame, label: str = "Colab") -> pd.DataFrame:
+    cols = ["Open_Time_UTC", "Close_Time_UTC", "Type", "Volume", "Open_Price", "Close_Price", "Reason", "PnL"]
+    if df is None or len(df) == 0:
+        return pd.DataFrame(columns=cols)
+    src = df.copy()
+    low = {c.lower().strip(): c for c in src.columns}
+
+    def _pick(*names):
+        for n in names:
+            if n in low:
+                return low[n]
+        return None
+
+    o_col  = _pick("open_time_utc", "open_time", "entry_time", "time")
+    c_col  = _pick("close_time_utc", "close_time", "exit_time") or o_col
+    t_col  = _pick("type", "side", "direction", "action")
+    v_col  = _pick("volume", "lots", "lot", "vol")
+    op_col = _pick("open_price", "entry_price", "price_open", "price")
+    cp_col = _pick("close_price", "exit_price", "price_close") or op_col
+    r_col  = _pick("reason", "exit_reason", "comment")
+    p_col  = _pick("pnl", "profit", "net_profit", "pnl ($)")
+
+    if not o_col or not t_col:
+        raise ValueError(
+            f"[{label}] Thiếu cột thời gian mở lệnh hoặc hướng lệnh (cần Open_Time_UTC & Type). "
+            f"Cột hiện có: {list(src.columns)}"
+        )
+
+    def _to_naive_ts(ser: pd.Series) -> pd.Series:
+        s_str = ser.astype(str).str.replace(r"^(\d{4})\.(\d{2})\.(\d{2})", r"\1-\2-\3", regex=True)
+        dt = pd.to_datetime(s_str, errors="coerce")
+        if getattr(dt.dt, "tz", None) is not None:
+            dt = dt.dt.tz_convert("UTC").dt.tz_localize(None)
+        return dt
+
+    out = pd.DataFrame()
+    out["Open_Time_UTC"]  = _to_naive_ts(src[o_col])
+    out["Close_Time_UTC"] = _to_naive_ts(src[c_col]) if c_col else out["Open_Time_UTC"]
+    out["Type"]           = src[t_col].astype(str).str.lower().str.strip()
+    out["Volume"]         = pd.to_numeric(src[v_col], errors="coerce").fillna(0.0) if v_col else 0.0
+    out["Open_Price"]     = pd.to_numeric(src[op_col], errors="coerce").fillna(0.0) if op_col else 0.0
+    out["Close_Price"]    = pd.to_numeric(src[cp_col], errors="coerce").fillna(0.0) if cp_col else out["Open_Price"]
+    out["Reason"]         = src[r_col].fillna("CLOSE").astype(str) if r_col else "CLOSE"
+    out["PnL"]            = pd.to_numeric(src[p_col], errors="coerce").fillna(0.0) if p_col else 0.0
+    out = out[out["Open_Time_UTC"].notna() & out["Type"].isin(["buy", "sell"])].copy()
+    return out.sort_values("Open_Time_UTC").reset_index(drop=True)
+
+
+def _greedy_fuzzy_match(
+    c_sec: np.ndarray,
+    c_dir: np.ndarray,
+    m_sec: np.ndarray,
+    m_dir: np.ndarray,
+    tolerance_sec: float,
+) -> List[Tuple[int, int, float]]:
+    """
+    Ghép cặp 1-1 tối ưu theo thời gian gần nhất trong cửa sổ `tolerance_sec` (cùng hướng).
+    Trả về danh sách (colab_idx, mt5_idx, dt_sec = c_sec - m_sec).
+    """
+    if len(c_sec) == 0 or len(m_sec) == 0:
+        return []
+    tol = float(max(0.0, tolerance_sec))
+    candidates: List[Tuple[float, int, int, float]] = []
+    for side in ("buy", "sell"):
+        ci = np.where(c_dir == side)[0]
+        mi = np.where(m_dir == side)[0]
+        if len(ci) == 0 or len(mi) == 0:
+            continue
+        m_times = m_sec[mi]
+        # m_times đã sắp xếp tăng dần theo Open_Time_UTC
+        lo_arr = np.searchsorted(m_times, c_sec[ci] - tol, side="left")
+        hi_arr = np.searchsorted(m_times, c_sec[ci] + tol, side="right")
+        for k in range(len(ci)):
+            c_idx = int(ci[k])
+            ct = float(c_sec[c_idx])
+            for j in range(int(lo_arr[k]), int(hi_arr[k])):
+                m_idx = int(mi[j])
+                dt = ct - float(m_times[j])
+                candidates.append((abs(dt), c_idx, m_idx, dt))
+
+    candidates.sort(key=lambda x: x[0])
+    used_c, used_m = set(), set()
+    pairs: List[Tuple[int, int, float]] = []
+    for _, c_idx, m_idx, dt in candidates:
+        if c_idx in used_c or m_idx in used_m:
+            continue
+        used_c.add(c_idx)
+        used_m.add(m_idx)
+        pairs.append((c_idx, m_idx, dt))
+    pairs.sort(key=lambda x: x[0])
+    return pairs
+
+
+def audit_mt5_parity(
+    colab_trades_df: pd.DataFrame,
+    mt5_source: Any,
+    *,
+    tolerance_sec: float = 5.0,
+    spread_est: float = 0.25,
+    bar_sec: float = 300.0,
+    vol_tol: float = 1e-4,
+    tz_offset_hours: Optional[float] = None,
+    auto_tz_offset: bool = True,
+    min_match_rate: float = 95.0,
+    top_n_worst: int = 5,
+    strict: bool = False,
+    show_html: bool = True,
+) -> Dict[str, Any]:
+    """
+    Bộ đối chiếu Parity 3 tầng giữa Colab (`colab_trades_df`) và MT5 Strategy Tester HTML Report:
+
+    - **Tầng 1 — Match Engine (Fuzzy Time-Window 1-1 Matching):**
+      Ghép 1-1 cùng hướng trong cửa sổ `|open_time_colab - open_time_mt5| <= tolerance_sec`
+      (chống lệch dây chuyền khi mất 1 lệnh), tự động dò lệch múi giờ Broker vs UTC (`auto_tz_offset=True`),
+      phân loại ngay 3 rổ: `MATCHED`, `MISSED_IN_COLAB` (MT5 có, Colab không), `EXTRA_IN_COLAB` (Colab có, MT5 không).
+    - **Tầng 2 — Execution Diff (trên các lệnh `MATCHED`):**
+      Gắn cờ `PASS` / `WARN` / `FAIL` cho 4 nhóm lỗi cốt lõi:
+        1. `PRICE_ENTRY_SHIFT`: `|open_price_colab - open_price_mt5| > 1.0 * spread_est`
+        2. `VOLUME_MISMATCH`: `|vol_colab - vol_mt5| > vol_tol`
+        3. `EXIT_REASON_DIFF`: Khác nhóm lý do đóng (`SL` vs `TP` / `BE` / `TIME_CLOSE`)
+        4. `DURATION_DIFF`: Thời gian giữ lệnh lệch quá `bar_sec` (1 nến)
+    - **Tầng 3 — Root-Cause Summary:**
+      Xuất báo cáo HTML Dark-Mode (`ea-ui-tbl`) gồm:
+        1. Bảng tổng quan Parity (`Match_Rate_%`, `Matched`, `Missed`, `Extra`, `Net_Diff`)
+        2. Top Error Clusters kèm chẩn đoán nguyên nhân gốc (vd thiếu bù Bid/Ask spread)
+        3. Top `top_n_worst` Worst Discrepancies theo `|pnl_diff|` để mở thẳng MT5 Visual Mode kiểm tra.
+
+    Tham số chính:
+      - `colab_trades_df`: DataFrame lệnh của Colab (từ Stage 2/3/4).
+      - `mt5_source`: Đường dẫn file `.html`/`.htm` MT5 Report, `bytes` HTML, chuỗi HTML, hoặc DataFrame MT5 Deals/Trades.
+      - `tolerance_sec`: Cửa sổ khớp thời gian mở lệnh (mặc định `5.0`s cho tick-based; dùng `300.0`s cho M5 bar-based).
+      - `spread_est`: Spread ước lượng theo giá (mặc định `$0.25` cho XAUUSD) để bắt `PRICE_ENTRY_SHIFT`.
+      - `bar_sec`: Độ dài 1 nến tính bằng giây (M5 = `300.0`) để bắt `DURATION_DIFF`.
+      - `tz_offset_hours`: Số giờ MT5 đi trước Colab (vd `+2` hoặc `+3` nếu MT5 theo giờ Server Broker còn Colab theo UTC).
+        Để `None` kèm `auto_tz_offset=True` để tự động dò trong `-12..+12` giờ.
+      - `min_match_rate`: Ngưỡng Match Rate (%) tối thiểu để đạt `PASS` (mặc định `95.0`).
+      - `strict`: Nếu `True` và `Match_Rate < min_match_rate`, tự động `raise RuntimeError` kèm hướng dẫn sửa nhanh.
+
+    Trả về `dict`:
+      `{"passed", "match_rate", "tz_offset_hours", "summary_df", "clusters_df", "worst5_df",
+        "matched_df", "missed_in_colab_df", "extra_in_colab_df", "html"}`
+    """
+    from . import tick_parity as _tp
+    from . import ui as _eui
+
+    doc_txt = _VALIDATOR_FIX_DOCS["MT5_PARITY_GUARD"]
+
+    # 0. Nạp & chuẩn hóa nguồn MT5 (file path / bytes / HTML string / DataFrame)
+    mt5_raw_df = None
+    if isinstance(mt5_source, pd.DataFrame):
+        mt5_raw_df = mt5_source.copy()
+    elif isinstance(mt5_source, (bytes, bytearray)):
+        _, mt5_raw_df = _tp.parse_mt5_html_report(bytes(mt5_source))
+    elif isinstance(mt5_source, str):
+        s_val = mt5_source.strip()
+        if os.path.isfile(s_val):
+            with open(s_val, "rb") as _f:
+                _, mt5_raw_df = _tp.parse_mt5_html_report(_f.read())
+        elif "<table" in s_val.lower() or "<html" in s_val.lower():
+            _, mt5_raw_df = _tp.parse_mt5_html_report(s_val.encode("utf-8", errors="ignore"))
+        else:
+            raise FileNotFoundError(
+                f"⛔ [MT5_PARITY_GUARD] Không tìm thấy file MT5 HTML Report: `{s_val}`.\n\n"
+                f"📖 HƯỚNG DẪN CÁCH GỌI ĐÚNG:\n{doc_txt}"
+            )
+    else:
+        raise TypeError(
+            f"⛔ [MT5_PARITY_GUARD] `mt5_source` phải là đường dẫn file .html, bytes hoặc DataFrame (nhận {type(mt5_source).__name__}).\n\n"
+            f"📖 HƯỚNG DẪN CÁCH GỌI ĐÚNG:\n{doc_txt}"
+        )
+
+    df_m = _normalize_trades_for_parity(_tp.mt5_deals_to_trades(mt5_raw_df), label="MT5")
+    df_c = _normalize_trades_for_parity(colab_trades_df, label="Colab")
+
+    c_sec = (df_c["Open_Time_UTC"].astype("datetime64[ns]").astype("int64") // 1_000_000_000).to_numpy(dtype=np.float64) if len(df_c) else np.array([], dtype=np.float64)
+    c_dir = df_c["Type"].to_numpy(dtype=object) if len(df_c) else np.array([], dtype=object)
+    m_sec_raw = (df_m["Open_Time_UTC"].astype("datetime64[ns]").astype("int64") // 1_000_000_000).to_numpy(dtype=np.float64) if len(df_m) else np.array([], dtype=np.float64)
+    m_dir = df_m["Type"].to_numpy(dtype=object) if len(df_m) else np.array([], dtype=object)
+
+    # Tự động dò lệch múi giờ Broker vs UTC nếu không chỉ định cứng
+    used_tz = float(tz_offset_hours) if tz_offset_hours is not None else 0.0
+    if tz_offset_hours is None and auto_tz_offset and len(c_sec) > 0 and len(m_sec_raw) > 0:
+        best_tz = 0.0
+        best_cnt = len(_greedy_fuzzy_match(c_sec, c_dir, m_sec_raw, m_dir, tolerance_sec))
+        for off_h in range(-12, 13):
+            if off_h == 0:
+                continue
+            cnt = len(_greedy_fuzzy_match(c_sec, c_dir, m_sec_raw - off_h * 3600.0, m_dir, tolerance_sec))
+            if cnt > best_cnt:
+                best_cnt = cnt
+                best_tz = float(off_h)
+        used_tz = best_tz
+
+    m_sec = m_sec_raw - used_tz * 3600.0
+    if used_tz != 0.0 and len(df_m) > 0:
+        df_m = df_m.copy()
+        df_m["Open_Time_Aligned"] = df_m["Open_Time_UTC"] - pd.to_timedelta(used_tz, unit="h")
+        df_m["Close_Time_Aligned"] = df_m["Close_Time_UTC"] - pd.to_timedelta(used_tz, unit="h")
+    else:
+        df_m = df_m.copy()
+        df_m["Open_Time_Aligned"] = df_m["Open_Time_UTC"]
+        df_m["Close_Time_Aligned"] = df_m["Close_Time_UTC"]
+
+    # TẦNG 1: Fuzzy Time-Window 1-1 Matching
+    pairs = _greedy_fuzzy_match(c_sec, c_dir, m_sec, m_dir, tolerance_sec)
+    matched_c = {p[0] for p in pairs}
+    matched_m = {p[1] for p in pairs}
+
+    missed_in_colab_df = df_m.iloc[[i for i in range(len(df_m)) if i not in matched_m]].copy().reset_index(drop=True)
+    extra_in_colab_df  = df_c.iloc[[i for i in range(len(df_c)) if i not in matched_c]].copy().reset_index(drop=True)
+
+    # TẦNG 2: Execution Diff trên các lệnh MATCHED
+    matched_rows = []
+    shift_diffs_signed: List[float] = []
+    shift_by_side = {"buy": [], "sell": []}
+    err_counts = {
+        "PRICE_ENTRY_SHIFT": 0,
+        "VOLUME_MISMATCH": 0,
+        "EXIT_REASON_DIFF": 0,
+        "DURATION_DIFF": 0,
+    }
+
+    for c_idx, m_idx, dt_sec in pairs:
+        rc = df_c.iloc[c_idx]
+        rm = df_m.iloc[m_idx]
+
+        px_diff = float(rc["Open_Price"]) - float(rm["Open_Price"])
+        vol_diff = float(rc["Volume"]) - float(rm["Volume"])
+        pnl_diff = float(rc["PnL"]) - float(rm["PnL"])
+
+        dur_c = float((rc["Close_Time_UTC"] - rc["Open_Time_UTC"]).total_seconds()) if pd.notna(rc["Close_Time_UTC"]) else 0.0
+        dur_m = float((rm["Close_Time_Aligned"] - rm["Open_Time_Aligned"]).total_seconds()) if pd.notna(rm["Close_Time_Aligned"]) else 0.0
+        dur_diff = dur_c - dur_m
+
+        grp_c = _canonical_exit_group(rc["Reason"])
+        grp_m = _canonical_exit_group(rm["Reason"])
+
+        flags: List[str] = []
+        severity = "PASS"
+
+        if abs(px_diff) > 1.0 * float(spread_est):
+            flags.append("PRICE_ENTRY_SHIFT")
+            err_counts["PRICE_ENTRY_SHIFT"] += 1
+            shift_diffs_signed.append(px_diff)
+            shift_by_side[str(rc["Type"])].append(px_diff)
+            severity = "FAIL" if abs(px_diff) > 2.0 * float(spread_est) else ("WARN" if severity == "PASS" else severity)
+
+        if abs(vol_diff) > float(vol_tol):
+            flags.append("VOLUME_MISMATCH")
+            err_counts["VOLUME_MISMATCH"] += 1
+            severity = "FAIL"
+
+        if grp_c != grp_m and grp_c != "OTHER" and grp_m != "OTHER":
+            flags.append("EXIT_REASON_DIFF")
+            err_counts["EXIT_REASON_DIFF"] += 1
+            if {grp_c, grp_m} == {"SL", "TP"}:
+                severity = "FAIL"
+            elif severity == "PASS":
+                severity = "WARN"
+
+        if abs(dur_diff) > float(bar_sec):
+            flags.append("DURATION_DIFF")
+            err_counts["DURATION_DIFF"] += 1
+            if abs(dur_diff) > 3.0 * float(bar_sec):
+                severity = "FAIL"
+            elif severity == "PASS":
+                severity = "WARN"
+
+        matched_rows.append({
+            "Open_Time_Colab": str(rc["Open_Time_UTC"]),
+            "Open_Time_MT5": str(rm["Open_Time_UTC"]),
+            "Time_Diff_s": round(float(dt_sec), 2),
+            "Type": str(rc["Type"]).upper(),
+            "Vol_Colab": round(float(rc["Volume"]), 4),
+            "Vol_MT5": round(float(rm["Volume"]), 4),
+            "Open_Colab": round(float(rc["Open_Price"]), 2),
+            "Open_MT5": round(float(rm["Open_Price"]), 2),
+            "Entry_Diff": round(px_diff, 3),
+            "Reason_Colab": str(rc["Reason"]),
+            "Reason_MT5": str(rm["Reason"]),
+            "Dur_Diff_s": round(dur_diff, 1),
+            "PnL_Colab": round(float(rc["PnL"]), 2),
+            "PnL_MT5": round(float(rm["PnL"]), 2),
+            "PnL_Diff": round(pnl_diff, 2),
+            "Abs_PnL_Diff": round(abs(pnl_diff), 2),
+            "Flags": ", ".join(flags) if flags else "OK",
+            "Status": severity,
+        })
+
+    matched_df = pd.DataFrame(matched_rows)
+    n_c, n_m, n_match = len(df_c), len(df_m), len(matched_df)
+    denom = max(n_c, n_m, 1)
+    match_rate = round(100.0 * n_match / denom, 2)
+    net_c = round(float(df_c["PnL"].sum()), 2) if n_c else 0.0
+    net_m = round(float(df_m["PnL"].sum()), 2) if n_m else 0.0
+    n_fail_rows = int((matched_df["Status"] == "FAIL").sum()) if n_match else 0
+    n_warn_rows = int((matched_df["Status"] == "WARN").sum()) if n_match else 0
+    passed = bool(match_rate >= float(min_match_rate) and n_match > 0)
+
+    # TẦNG 3: Root-Cause Summary
+    summary_df = pd.DataFrame([{
+        "Match_Rate_%": match_rate,
+        "Matched": f"{n_match}/{denom}",
+        "MT5_Trades": n_m,
+        "Colab_Trades": n_c,
+        "Missed_in_Colab": len(missed_in_colab_df),
+        "Extra_in_Colab": len(extra_in_colab_df),
+        "Matched_FAIL": n_fail_rows,
+        "Matched_WARN": n_warn_rows,
+        "TZ_Offset_H": f"{used_tz:+.0f}h",
+        "Net_Colab": net_c,
+        "Net_MT5": net_m,
+        "Net_Diff": round(net_c - net_m, 2),
+        "Verdict": "✅ PASS" if passed else "⛔ FAIL",
+    }])
+
+    cluster_rows = []
+    if err_counts["PRICE_ENTRY_SHIFT"] > 0:
+        med_sh = float(np.median(shift_diffs_signed))
+        same_sign_ratio = max(
+            sum(1 for x in shift_diffs_signed if x > 0),
+            sum(1 for x in shift_diffs_signed if x < 0),
+        ) / len(shift_diffs_signed)
+        side_note = (
+            f"BUY={len(shift_by_side['buy'])}, SELL={len(shift_by_side['sell'])}"
+        )
+        if same_sign_ratio >= 0.7:
+            diag = (
+                f"Khả năng cao thiếu bù Bid/Ask spread ({side_note}, median lệch {med_sh:+.2f}$). "
+                f"Kiểm tra khớp BUY=Ask / SELL=Bid."
+            )
+        else:
+            diag = f"Lệch giá vào lệnh 2 chiều ({side_note}, median {med_sh:+.2f}$) — nghi ngờ lệch tick hoặc slippage mở nến."
+        cluster_rows.append({"Error_Cluster": "PRICE_ENTRY_SHIFT", "Count": err_counts["PRICE_ENTRY_SHIFT"], "Severity": "FAIL/WARN", "Root_Cause_Diagnosis": diag})
+
+    if err_counts["VOLUME_MISMATCH"] > 0:
+        cluster_rows.append({
+            "Error_Cluster": "VOLUME_MISMATCH",
+            "Count": err_counts["VOLUME_MISMATCH"],
+            "Severity": "FAIL",
+            "Root_Cause_Diagnosis": "Sai lệch khối lượng lot — kiểm tra công thức tính % risk, contract_size hoặc làm tròn floor(lot_step).",
+        })
+
+    if err_counts["EXIT_REASON_DIFF"] > 0:
+        cluster_rows.append({
+            "Error_Cluster": "EXIT_REASON_DIFF",
+            "Count": err_counts["EXIT_REASON_DIFF"],
+            "Severity": "FAIL/WARN",
+            "Root_Cause_Diagnosis": "Khác lý do đóng lệnh (vd SL vs TP) — kiểm tra thứ tự quét giá trong cùng 1 nến/tick hoặc logic BE/Trailing.",
+        })
+
+    if err_counts["DURATION_DIFF"] > 0:
+        cluster_rows.append({
+            "Error_Cluster": "DURATION_DIFF",
+            "Count": err_counts["DURATION_DIFF"],
+            "Severity": "WARN/FAIL",
+            "Root_Cause_Diagnosis": f"Thời gian giữ lệnh lệch > {int(bar_sec)}s — kiểm tra dời SL/TP (BE/Trailing) hoặc giờ đóng cuối ngày/cuối tuần.",
+        })
+
+    if len(missed_in_colab_df) > 0:
+        cluster_rows.append({
+            "Error_Cluster": "MISSED_IN_COLAB",
+            "Count": len(missed_in_colab_df),
+            "Severity": "WARN",
+            "Root_Cause_Diagnosis": "MT5 có nhưng Colab không mở — thường do Colab lọc điều kiện quá chặt, lệch múi giờ phiên hoặc lệch warm-up chỉ báo.",
+        })
+
+    if len(extra_in_colab_df) > 0:
+        cluster_rows.append({
+            "Error_Cluster": "EXTRA_IN_COLAB",
+            "Count": len(extra_in_colab_df),
+            "Severity": "WARN",
+            "Root_Cause_Diagnosis": "Colab có nhưng MT5 không mở — thường do MT5 từ chối (Invalid stops, Stops/Freeze Level, thiếu margin hoặc cooldown/daily pause).",
+        })
+
+    if not cluster_rows:
+        cluster_rows.append({
+            "Error_Cluster": "NO_SYSTEMIC_ERRORS",
+            "Count": 0,
+            "Severity": "PASS",
+            "Root_Cause_Diagnosis": "✅ Không phát hiện cụm lỗi hệ thống nào giữa Colab và MT5!",
+        })
+    clusters_df = pd.DataFrame(cluster_rows).sort_values("Count", ascending=False).reset_index(drop=True)
+
+    worst_cols = [
+        "Open_Time_Colab", "Open_Time_MT5", "Type", "Open_Colab", "Open_MT5",
+        "Entry_Diff", "Reason_Colab", "Reason_MT5", "PnL_Colab", "PnL_MT5", "PnL_Diff", "Flags", "Status",
+    ]
+    if n_match > 0:
+        worst5_df = (
+            matched_df.sort_values("Abs_PnL_Diff", ascending=False)
+            .head(int(top_n_worst))[worst_cols]
+            .reset_index(drop=True)
+        )
+    else:
+        worst5_df = pd.DataFrame(columns=worst_cols)
+
+    # Render HTML Dark-Mode chuẩn ea-ui-tbl (tương thích Changelog Guard & Stage 6 parity_html)
+    badge_bg = "#0d1f14" if passed else "#2b1111"
+    badge_bd = "#2ea043" if passed else "#f85149"
+    badge_cl = "#3fb950" if passed else "#f85149"
+    badge_html = (
+        f"<div style='margin:8px 0;padding:10px 14px;background:{badge_bg};border:1px solid {badge_bd};"
+        f"border-radius:8px;color:{badge_cl};font-size:13px;font-weight:700;'>"
+        f"{'✅' if passed else '⛔'} MT5 PARITY AUDIT (3-LAYER): {'PASS' if passed else 'FAIL'} — "
+        f"Match Rate: {match_rate:.2f}% ({n_match}/{denom} lệnh) | "
+        f"Missed in Colab: {len(missed_in_colab_df)} | Extra in Colab: {len(extra_in_colab_df)} | "
+        f"TZ Offset: {used_tz:+.0f}h (tol={tolerance_sec}s)"
+        f"</div>"
+    )
+
+    h_sum = _eui.render_table(summary_df, title="📊 Tầng 1 & 3 — Tổng quan Parity (Colab ↔ MT5)", pin_baseline=False, show_html=False)
+    h_cls = _eui.render_table(clusters_df, title="🔍 Tầng 2 & 3 — Top Error Clusters & Chẩn đoán nguyên nhân gốc", pin_baseline=False, show_html=False)
+    h_w5  = _eui.render_table(worst5_df, title=f"🎯 Tầng 3 — Top {int(top_n_worst)} Worst Discrepancies (Mở đúng giờ này trên MT5 Visual Mode)", pin_baseline=False, show_html=False)
+    doc_block = _validator_doc_html(doc_txt) if not passed else ""
+    full_html = badge_html + h_sum + h_cls + h_w5 + doc_block
+
+    if show_html:
+        try:
+            display(HTML(full_html))
+        except Exception:
+            pass
+
+    if (not passed) and strict:
+        raise RuntimeError(
+            f"⛔ [MT5 PARITY FAIL] Match Rate = {match_rate:.2f}% < {min_match_rate:.1f}% "
+            f"(Matched={n_match}/{denom}, Missed={len(missed_in_colab_df)}, Extra={len(extra_in_colab_df)}).\n\n"
+            f"📖 HƯỚNG DẪN CÁCH GỌI & ĐỐI CHIẾU:\n{doc_txt}"
+        )
+
+    return {
+        "passed": passed,
+        "match_rate": match_rate,
+        "tz_offset_hours": used_tz,
+        "summary_df": summary_df,
+        "clusters_df": clusters_df,
+        "worst5_df": worst5_df,
+        "matched_df": matched_df,
+        "missed_in_colab_df": missed_in_colab_df,
+        "extra_in_colab_df": extra_in_colab_df,
+        "html": full_html,
+    }
+
 

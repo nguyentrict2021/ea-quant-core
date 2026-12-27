@@ -318,3 +318,135 @@ def compare_mt5_parity(df_colab_deals: pd.DataFrame, mt5_sum: dict, df_mt5_deals
         ])
 
     return df_summary, df_in_comments, df_cycles
+
+
+def _parse_mt5_time(val) -> pd.Timestamp:
+    s = str(val or "").strip()
+    if not s or s.lower() == "nan":
+        return pd.NaT
+    # MT5 uses YYYY.MM.DD HH:MM:SS(.fff)
+    s_norm = re.sub(r"^(\d{4})\.(\d{2})\.(\d{2})", r"\1-\2-\3", s)
+    ts = pd.to_datetime(s_norm, errors="coerce")
+    if pd.notna(ts) and getattr(ts, "tzinfo", None) is not None:
+        ts = ts.tz_convert("UTC").tz_localize(None)
+    return ts
+
+
+def _extract_mt5_reason(comment: str) -> str:
+    c = str(comment or "").strip()
+    cl = c.lower()
+    if not cl or cl == "nan":
+        return "CLOSE"
+    if cl.startswith("sl ") or cl == "sl" or "[sl" in cl:
+        return "SL"
+    if cl.startswith("tp ") or cl == "tp" or "[tp" in cl:
+        return "TP"
+    if "end of test" in cl:
+        return "EOD"
+    if cl.startswith("so ") or "stop out" in cl:
+        return "SO"
+    if "fri" in cl:
+        return "FRI_CLOSE"
+    if "be" in cl or "breakeven" in cl:
+        return "BE"
+    return c
+
+
+def mt5_deals_to_trades(df_mt5_deals: pd.DataFrame) -> pd.DataFrame:
+    """
+    Chuyển bảng Deals của MT5 HTML Report (mỗi lệnh gồm 2 dòng `in` & `out`, hoặc `in/out`)
+    thành bảng Trades chuẩn 1 dòng/lệnh cùng schema với `colab_trades_df`:
+      [Open_Time_UTC, Close_Time_UTC, Type, Volume, Open_Price, Close_Price, Reason, PnL, Comment]
+    Nếu truyền vào DataFrame đã ở dạng Trade-level (`Open_Time_UTC` / `Open_Time`), hàm sẽ chuẩn hóa cột và trả về trực tiếp.
+    """
+    cols_out = ["Open_Time_UTC", "Close_Time_UTC", "Type", "Volume", "Open_Price", "Close_Price", "Reason", "PnL", "Comment"]
+    if df_mt5_deals is None or len(df_mt5_deals) == 0:
+        return pd.DataFrame(columns=cols_out)
+
+    df = df_mt5_deals.copy()
+    col_lower = {c.lower().strip(): c for c in df.columns}
+    dir_col = next((c for c in df.columns if "direction" in c.lower()), None)
+
+    # Nếu đã ở dạng Trade-level (có Open_Time / Close_Time và không phải bảng Deals in/out)
+    has_in_out = bool(dir_col and df[dir_col].astype(str).str.lower().isin(["in", "out", "in/out"]).any())
+    if not has_in_out:
+        out = pd.DataFrame()
+        o_col = next((col_lower[k] for k in ("open_time_utc", "open_time", "entry_time", "time") if k in col_lower), None)
+        c_col = next((col_lower[k] for k in ("close_time_utc", "close_time", "exit_time") if k in col_lower), o_col)
+        t_col = next((col_lower[k] for k in ("type", "side", "direction", "action") if k in col_lower), None)
+        v_col = next((col_lower[k] for k in ("volume", "lots", "lot", "vol") if k in col_lower), None)
+        op_col = next((col_lower[k] for k in ("open_price", "entry_price", "price_open", "price") if k in col_lower), None)
+        cp_col = next((col_lower[k] for k in ("close_price", "exit_price", "price_close") if k in col_lower), op_col)
+        r_col = next((col_lower[k] for k in ("reason", "exit_reason", "comment") if k in col_lower), None)
+        p_col = next((col_lower[k] for k in ("pnl", "profit", "net_profit") if k in col_lower), None)
+
+        out["Open_Time_UTC"] = df[o_col].apply(_parse_mt5_time) if o_col else pd.NaT
+        out["Close_Time_UTC"] = df[c_col].apply(_parse_mt5_time) if c_col else out["Open_Time_UTC"]
+        out["Type"] = df[t_col].astype(str).str.lower().str.strip() if t_col else "buy"
+        out["Volume"] = df[v_col].apply(_to_float).fillna(0.0) if v_col else 0.0
+        out["Open_Price"] = df[op_col].apply(_to_float).fillna(0.0) if op_col else 0.0
+        out["Close_Price"] = df[cp_col].apply(_to_float).fillna(0.0) if cp_col else out["Open_Price"]
+        out["Comment"] = df[r_col].astype(str) if r_col else ""
+        out["Reason"] = out["Comment"].apply(_extract_mt5_reason)
+        out["PnL"] = df[p_col].apply(_to_float).fillna(0.0) if p_col else 0.0
+        return out[out["Type"].isin(["buy", "sell"]) & out["Open_Time_UTC"].notna()].reset_index(drop=True)
+
+    # Bảng MT5 Deals chuẩn (in / out / in/out)
+    time_col = next((c for c in df.columns if c.lower().strip() == "time"), df.columns[0])
+    type_col = next((c for c in df.columns if c.lower().strip() == "type"), None)
+    vol_col  = next((c for c in df.columns if "volume" in c.lower()), None)
+    px_col   = next((c for c in df.columns if c.lower().strip() == "price"), None)
+    prof_col = next((c for c in df.columns if c.lower().strip() == "profit"), None)
+    swap_col = next((c for c in df.columns if c.lower().strip() == "swap"), None)
+    comm_col = next((c for c in df.columns if "commission" in c.lower()), None)
+    cmt_col  = next((c for c in df.columns if "comment" in c.lower()), None)
+
+    open_queues = {"buy": [], "sell": []}
+    trades = []
+
+    for _, row in df.iterrows():
+        d_dir = str(row.get(dir_col, "")).strip().lower()
+        d_type = str(row.get(type_col, "")).strip().lower() if type_col else ""
+        if d_type not in ("buy", "sell"):
+            continue
+        t_val = _parse_mt5_time(row.get(time_col))
+        vol = _to_float(row.get(vol_col)) or 0.0
+        px = _to_float(row.get(px_col)) or 0.0
+        prof = _to_float(row.get(prof_col)) or 0.0 if prof_col else 0.0
+        swap = _to_float(row.get(swap_col)) or 0.0 if swap_col else 0.0
+        comm = _to_float(row.get(comm_col)) or 0.0 if comm_col else 0.0
+        cmt = str(row.get(cmt_col, "")).strip() if cmt_col else ""
+        if cmt.lower() == "nan":
+            cmt = ""
+
+        if d_dir == "in":
+            open_queues[d_type].append({
+                "open_time": t_val, "type": d_type, "vol": vol,
+                "open_px": px, "comm_in": comm, "swap_in": swap, "cmt_in": cmt,
+            })
+        elif d_dir in ("out", "in/out"):
+            # MT5: đóng lệnh BUY bằng deal SELL (out); đóng lệnh SELL bằng deal BUY (out)
+            closed_side = "buy" if d_type == "sell" else "sell"
+            if open_queues[closed_side]:
+                op = open_queues[closed_side].pop(0)
+                trades.append({
+                    "Open_Time_UTC": op["open_time"],
+                    "Close_Time_UTC": t_val,
+                    "Type": op["type"],
+                    "Volume": round(float(op["vol"] or vol), 4),
+                    "Open_Price": float(op["open_px"]),
+                    "Close_Price": float(px),
+                    "Reason": _extract_mt5_reason(cmt),
+                    "PnL": round(float(prof + swap + comm + op["comm_in"] + op["swap_in"]), 2),
+                    "Comment": cmt,
+                })
+            if d_dir == "in/out":
+                open_queues[d_type].append({
+                    "open_time": t_val, "type": d_type, "vol": vol,
+                    "open_px": px, "comm_in": 0.0, "swap_in": 0.0, "cmt_in": cmt,
+                })
+
+    if not trades:
+        return pd.DataFrame(columns=cols_out)
+    return pd.DataFrame(trades)[cols_out].reset_index(drop=True)
+

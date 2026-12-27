@@ -39,6 +39,6 @@ Thư viện chỉ báo định lượng **Single Source of Truth** dùng chung c
 | **Stage 1** | Bootstrap & Data | Nạp `ea-quant-core` từ GitHub, tải tick, tạo thư mục & bật Guards | Không chứa logic chiến lược |
 | **Stage 2** | BASE | Chạy logic gốc đúng mô tả ban đầu, xuất 3 bảng + `audit_stage2_trades(..., strict=True)` | Cố định `be_trigger_r=0.0`, dùng làm mốc `A_Base` |
 | **Stage 3** | A/B Lab | Thử mọi cải tiến so với `A_Base`: B1 (đổi RR/SL), B2 (thêm BE/Trailing), B3 (thêm bộ lọc phiên/EMA/ADX/volume...), B4 (grid tham số) | Log mọi kết quả vào `EA_Quant_Experiments.csv` kèm link `.set` từng dòng |
-| **Stage 4** | Parity / ML (tuỳ dự án) | Đối chiếu Colab–MT5 hoặc thử Meta-Labeling (LightGBM/ONNX) | Chỉ chạy cho ứng viên đã thắng ở Stage 3 |
+| **Stage 4** | Parity / ML (tuỳ dự án) | Đối chiếu Colab–MT5 hoặc thử Meta-Labeling (LightGBM/ONNX) | Chỉ chạy cho ứng viên đã thắng ở Stage 3; đối chiếu MT5 dùng `val.audit_mt5_parity(...)` |
 | **Stage 5** | WFO & Monte Carlo | Kiểm định độ bền (IS/OOS, block MC 5,000 lần) | Chốt cấu hình `FINAL_MQ5` |
 | **Stage 6** | Release | Xuất HTML/PDF/MT5 `.set` & đồng bộ Drive/SQLite | Dùng `ea_core.stage6.run_stage6_release(...)` |
