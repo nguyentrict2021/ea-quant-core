@@ -254,6 +254,16 @@ _VALIDATOR_FIX_DOCS: Dict[str, str] = {
         "# Xem toàn bộ hàm hiện có trên GitHub: print(val.list_github_indicators())\n"
         "# Nếu chỉ báo bạn cần CHƯA CÓ trong ea_core.indicators -> DỪNG LẠI để bổ sung lên GitHub `ea-quant-core` trước!"
     ),
+    "MQ5_AUDIT_GUARD": (
+        "# Quy chuẩn MQL5 (Hard Cap $20 trên Broker + Virtual SL chỉ đóng khi kết thúc nến OnNewBar):\n"
+        "#include <EAQuant/RiskGuard.mqh>\n"
+        "double hardSL = EAQ_CalcHardCapSL(_Symbol, isBuy, entryPrice, lot, InpMaxSLUSD);\n"
+        "trade.Buy(lot, _Symbol, ask, hardSL, tpPrice);  // Gửi hardSL ($20), KHÔNG gửi virtSL lên Broker!\n"
+        "// Trong OnTick() khi phát hiện nến mới (isNewBar == true):\n"
+        "EAQ_CheckBarCloseVirtSL(trade, _Symbol, _Period, InpMagic, g_virtSL, InpSessStartMin, InpSessEndMin);\n"
+        "// Quét tĩnh file .mq5 trước khi chạy MT5 Strategy Tester:\n"
+        "mq5_res = val.audit_mq5_source('/path/to/MyEA.mq5', sl_on_bar_close=True, hard_sl_cap_usd=20.0, strict=True)"
+    ),
 }
 
 _BASE_REF_KEY_NAMES = (
@@ -2760,6 +2770,9 @@ def audit_mt5_parity(
     spread_est: float = 0.25,
     bar_sec: float = 300.0,
     vol_tol: float = 1e-4,
+    sl_on_bar_close: bool = True,
+    hard_sl_cap_usd: float = 20.0,
+    bar_close_tol_sec: float = 10.0,
     tz_offset_hours: Optional[float] = None,
     auto_tz_offset: bool = True,
     strict_inputs: bool = True,
@@ -3141,6 +3154,72 @@ def audit_mt5_parity(
             "Root_Cause_Diagnosis": "Colab có nhưng MT5 không mở — thường do MT5 từ chối (Invalid stops, Stops/Freeze Level, thiếu margin hoặc cooldown/daily pause).",
         })
 
+    # TẦNG 2B: Behavioral Audit trực tiếp trên lệnh MT5 (bắt lỗi cắt SL giữa nến & vượt Hard Cap)
+    intrabar_viol_rows = []
+    hard_cap_exceed_cnt = 0
+    if len(df_m) > 0 and float(bar_sec) > 0:
+        for _mi, _rm in df_m.iterrows():
+            _pnl_m = float(_rm["PnL"])
+            _grp_m = _canonical_exit_group(_rm["Reason"])
+            _ct_m = _rm["Close_Time_Aligned"]
+            if float(hard_sl_cap_usd) > 0 and _pnl_m < -(float(hard_sl_cap_usd) * 1.25 + 1.0):
+                hard_cap_exceed_cnt += 1
+            if (
+                sl_on_bar_close
+                and float(hard_sl_cap_usd) > 0
+                and _pnl_m < -0.50
+                and _grp_m in ("SL", "OTHER")
+                and pd.notna(_ct_m)
+            ):
+                _c_sec_val = float(_ct_m.value // 1_000_000_000)
+                _mod_b = _c_sec_val % float(bar_sec)
+                _dist_b = min(_mod_b, float(bar_sec) - _mod_b)
+                if _dist_b > float(bar_close_tol_sec) and abs(_pnl_m) < float(hard_sl_cap_usd) * 0.85:
+                    intrabar_viol_rows.append({
+                        "MT5_Open_Time": str(_rm["Open_Time_UTC"]),
+                        "MT5_Close_Time": str(_rm["Close_Time_UTC"]),
+                        "Type": str(_rm["Type"]).upper(),
+                        "Close_Price": round(float(_rm["Close_Price"]), 2),
+                        "PnL ($)": round(_pnl_m, 2),
+                        "Off_Bar_Sec": round(_dist_b, 1),
+                        "Reason": str(_rm["Reason"]),
+                    })
+
+    intrabar_sl_df = pd.DataFrame(intrabar_viol_rows) if intrabar_viol_rows else pd.DataFrame(
+        columns=["MT5_Open_Time", "MT5_Close_Time", "Type", "Close_Price", "PnL ($)", "Off_Bar_Sec", "Reason"]
+    )
+    intrabar_alert_html = ""
+    if len(intrabar_sl_df) > 0:
+        _ex0 = intrabar_sl_df.iloc[0]
+        cluster_rows.append({
+            "Error_Cluster": "MT5_INTRABAR_SL_VIOLATION",
+            "Count": len(intrabar_sl_df),
+            "Severity": "FAIL",
+            "Root_Cause_Diagnosis": (
+                f"MT5 cắt SL GIỮA NẾN khi lỗ nhỏ hơn Hard Cap ${hard_sl_cap_usd:.0f} "
+                f"(vd đóng lúc {_ex0['MT5_Close_Time']}, lệch {_ex0['Off_Bar_Sec']}s, lỗ {_ex0['PnL ($)']}$)! "
+                f"File `.mq5` đang gửi thẳng Virtual SL lên Broker thay vì Hard Cap ${hard_sl_cap_usd:.0f} + đóng Virtual SL ở OnNewBar."
+            ),
+        })
+        intrabar_alert_html = (
+            f"<div style='margin:8px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+            f"border-radius:8px;color:#ffa198;font-size:12.5px;'>"
+            f"<b style='color:#f85149;'>⛔ [MT5_INTRABAR_SL_VIOLATION] Phát hiện {len(intrabar_sl_df)} lệnh MT5 bị cắt SL GIỮA NẾN "
+            f"(lỗ &lt; Hard Cap ${hard_sl_cap_usd:.0f})!</b><br>"
+            f"Ví dụ: Mở <code>{_ex0['MT5_Open_Time']}</code> → Đóng <code>{_ex0['MT5_Close_Time']}</code> "
+            f"(lệch mốc nến <b>{_ex0['Off_Bar_Sec']}s</b>, PnL=<b>{_ex0['PnL ($)']}$</b>). "
+            f"Hãy sửa `.mq5` dùng <code>EAQ_CalcHardCapSL</code> (${hard_sl_cap_usd:.0f}) làm SL Broker và <code>EAQ_CheckBarCloseVirtSL</code> trong <code>OnNewBar</code>!"
+            f"{_validator_doc_html(_VALIDATOR_FIX_DOCS['MQ5_AUDIT_GUARD'])}</div>"
+        )
+
+    if hard_cap_exceed_cnt > 0:
+        cluster_rows.append({
+            "Error_Cluster": "MT5_HARD_CAP_EXCEEDED",
+            "Count": hard_cap_exceed_cnt,
+            "Severity": "FAIL",
+            "Root_Cause_Diagnosis": f"Có {hard_cap_exceed_cnt} lệnh MT5 lỗ vượt quá Hard Cap ${hard_sl_cap_usd:.0f} — kiểm tra lại công thức `EAQ_CalcHardCapSL` hoặc trượt giá rollover.",
+        })
+
     if not cluster_rows:
         cluster_rows.append({
             "Error_Cluster": "NO_SYSTEMIC_ERRORS",
@@ -3181,7 +3260,7 @@ def audit_mt5_parity(
     h_cls = _eui.render_table(clusters_df, title="🔍 Tầng 2 & 3 — Top Error Clusters & Chẩn đoán nguyên nhân gốc", pin_baseline=False, show_html=False)
     h_w5  = _eui.render_table(worst5_df, title=f"🎯 Tầng 3 — Top {int(top_n_worst)} Worst Discrepancies (Mở đúng giờ này trên MT5 Visual Mode)", pin_baseline=False, show_html=False)
     doc_block = _validator_doc_html(doc_txt) if not passed else ""
-    full_html = inputs_alert_html + champ_warn_html + badge_html + h_sum + h_cls + h_w5 + doc_block
+    full_html = inputs_alert_html + intrabar_alert_html + champ_warn_html + badge_html + h_sum + h_cls + h_w5 + doc_block
 
     if show_html:
         try:
@@ -3205,6 +3284,7 @@ def audit_mt5_parity(
         "mt5_detected_variant": mt5_det_var,
         "stage3_champion": s3_champ,
         "inputs_diff_df": inputs_diff_df,
+        "intrabar_sl_violations_df": intrabar_sl_df,
         "summary_df": summary_df,
         "clusters_df": clusters_df,
         "worst5_df": worst5_df,
@@ -3213,5 +3293,158 @@ def audit_mt5_parity(
         "extra_in_colab_df": extra_in_colab_df,
         "html": full_html,
     }
+
+
+# ---------------------------------------------------------------------------
+# 7. MQL5 STATIC CODE AUDITOR (QUÉT FILE .mq5 TRƯỚC KHI BIÊN DỊCH / TEST MT5)
+# ---------------------------------------------------------------------------
+def audit_mq5_source(
+    mq5_source: str,
+    *,
+    sl_on_bar_close: bool = True,
+    hard_sl_cap_usd: float = 20.0,
+    expect_wilder_adx: bool = False,
+    strict: bool = False,
+    show_html: bool = True,
+) -> Dict[str, Any]:
+    """
+    Quét tĩnh file `.mq5` (đường dẫn file hoặc chuỗi code MQL5) để chặn 5 lỗi phổ biến gây lệch MT5 vs Colab:
+      1. `MQ5_VIRT_SL_SENT_TO_BROKER`: Gửi thẳng Virtual SL lên Broker thay vì Hard Cap `$20` + đóng Virtual SL khi đóng nến (`OnNewBar`).
+      2. `MQ5_LOOKAHEAD_BAR0`: Lấy tín hiệu từ bar `0` (nến đang chạy) thay vì bar `>= 1` (nến đã đóng).
+      3. `MQ5_NO_SESSION_GUARD`: Thiếu `IsMarketTradeAllowed()` / `SymbolInfoSessionTrade` / Session Lock.
+      4. `MQ5_INDICATOR_MISMATCH`: Gọi `iADX()` (MT5 dùng EMA) khi Colab dùng `calc_adx()` (Wilder — khớp `iADXWilder()`).
+      5. `MQ5_NO_FRIDAY_CLOSE`: Thiếu logic đóng lệnh cuối tuần (`FriClose`).
+
+    Trả về `dict`: `{"passed", "fail_count", "warn_count", "report_df", "issues", "html"}`.
+    """
+    from . import ui as _eui
+
+    doc_txt = _VALIDATOR_FIX_DOCS["MQ5_AUDIT_GUARD"]
+    src_label = "inline_mq5"
+    if isinstance(mq5_source, str) and os.path.isfile(mq5_source.strip()):
+        src_label = os.path.basename(mq5_source.strip())
+        with open(mq5_source.strip(), "r", encoding="utf-8", errors="ignore") as _f:
+            raw = _f.read()
+    elif isinstance(mq5_source, str):
+        raw = mq5_source
+    else:
+        raise TypeError(f"`mq5_source` phải là đường dẫn file .mq5 hoặc chuỗi code MQL5 (nhận {type(mq5_source).__name__}).")
+
+    # Loại bỏ comment // và /* */ để quét code chính xác
+    clean = re.sub(r"/\*.*?\*/", "", raw, flags=re.DOTALL)
+    clean = re.sub(r"//[^\n]*", "", clean)
+
+    checks: List[Dict[str, Any]] = []
+    issues: List[str] = []
+
+    # 1. Hard Cap SL ($20) vs Virtual Bar-Close SL
+    if sl_on_bar_close:
+        has_hardcap_calc = bool(
+            re.search(r"\b(EAQ_CalcHardCapSL|hard_?sl|HardSL|hardCap|MaxSLUSD|InpMaxSL)\b", clean, re.IGNORECASE)
+        )
+        has_newbar_close = bool(
+            re.search(r"\b(EAQ_CheckBarCloseVirtSL|PositionClose)\b", clean)
+            and re.search(r"\b(isNewBar|lastBarTime|g_lastBar|iTime\s*\(|EAQ_CheckBarCloseVirtSL)\b", clean, re.IGNORECASE)
+        )
+        # Bắt lỗi truyền thẳng virtSL/swingSL/atrSL/sigSL vào trade.Buy/Sell(..., sl, tp)
+        bad_order_sl = re.findall(
+            r"\b(?:Buy|Sell)\s*\([^;]*?,\s*([A-Za-z0-9_]*(?:virt|swing|atr|sig|raw)[A-Za-z0-9_]*sl[A-Za-z0-9_]*)\s*,",
+            clean, flags=re.IGNORECASE,
+        )
+        if bad_order_sl:
+            msg = f"[MQ5_VIRT_SL_SENT_TO_BROKER] Phát hiện truyền trực tiếp `{bad_order_sl[0]}` vào `Buy/Sell` — sẽ bị MT5 cắt SL giữa nến! Phải truyền `hardSL` (${hard_sl_cap_usd:.0f}) từ `EAQ_CalcHardCapSL`."
+            checks.append({"Rule": "MQ5_VIRT_SL_SENT_TO_BROKER", "Status": "❌ FAIL", "Detail": msg})
+            issues.append(msg)
+        elif not has_hardcap_calc or not has_newbar_close:
+            miss = []
+            if not has_hardcap_calc:
+                miss.append(f"chưa thấy tính Hard Cap SL (${hard_sl_cap_usd:.0f})")
+            if not has_newbar_close:
+                miss.append("chưa thấy đóng Virtual SL theo nến đóng (`EAQ_CheckBarCloseVirtSL` / `PositionClose` trong `isNewBar`)")
+            msg = f"[MQ5_VIRT_SL_SENT_TO_BROKER] Thiếu cơ chế Bar-Close SL + Hard Cap: {'; '.join(miss)}."
+            checks.append({"Rule": "MQ5_VIRT_SL_SENT_TO_BROKER", "Status": "❌ FAIL", "Detail": msg})
+            issues.append(msg)
+        else:
+            checks.append({"Rule": "MQ5_VIRT_SL_SENT_TO_BROKER", "Status": "✅ PASS", "Detail": f"Đã có Hard Cap SL (${hard_sl_cap_usd:.0f}) + đóng Virtual SL theo nến đóng."})
+
+    # 2. Look-Ahead bar 0 check
+    la_hits = re.findall(r"\b(CopyBuffer\s*\([^;]+,\s*0\s*,\s*1\s*,|i(?:Close|High|Low|Open)\s*\([^;]+,\s*0\s*\))", clean)
+    if la_hits:
+        msg = f"[MQ5_LOOKAHEAD_BAR0] Phát hiện đọc giá/chỉ báo ở bar 0 (`{la_hits[0][:50]}`) — nguy cơ Look-Ahead! Hãy dùng shift >= 1 (nến đã đóng)."
+        checks.append({"Rule": "MQ5_LOOKAHEAD_BAR0", "Status": "❌ FAIL", "Detail": msg})
+        issues.append(msg)
+    else:
+        checks.append({"Rule": "MQ5_LOOKAHEAD_BAR0", "Status": "✅ PASS", "Detail": "Không phát hiện đọc tín hiệu từ bar 0."})
+
+    # 3. Session & Market-Closed Guard
+    has_sess = bool(
+        re.search(r"\b(IsMarketTradeAllowed|EAQ_IsMarketTradeAllowed|SymbolInfoSessionTrade|SYMBOL_TRADE_MODE_FULL)\b", clean)
+    )
+    if not has_sess:
+        msg = "[MQ5_NO_SESSION_GUARD] Thiếu kiểm tra `IsMarketTradeAllowed()` / `SymbolInfoSessionTrade` trước khi đặt/đóng/sửa lệnh!"
+        checks.append({"Rule": "MQ5_NO_SESSION_GUARD", "Status": "❌ FAIL", "Detail": msg})
+        issues.append(msg)
+    else:
+        checks.append({"Rule": "MQ5_NO_SESSION_GUARD", "Status": "✅ PASS", "Detail": "Đã có Market-Closed & Session Guard."})
+
+    # 4. Indicator Parity (iADX vs iADXWilder)
+    uses_iadx_ema = bool(re.search(r"\biADX\s*\(", clean))
+    uses_iadx_wilder = bool(re.search(r"\biADXWilder\s*\(", clean))
+    if uses_iadx_ema and not uses_iadx_wilder:
+        st = "❌ FAIL" if expect_wilder_adx else "⚠️ WARN"
+        msg = "[MQ5_INDICATOR_MISMATCH] File `.mq5` đang gọi `iADX()` (MT5 dùng EMA) trong khi `ea_core.indicators.calc_adx()` dùng Wilder (`iADXWilder()`). Đổi sang `iADXWilder()` để khớp 1:1 với Colab!"
+        checks.append({"Rule": "MQ5_INDICATOR_MISMATCH", "Status": st, "Detail": msg})
+        if expect_wilder_adx:
+            issues.append(msg)
+    else:
+        checks.append({"Rule": "MQ5_INDICATOR_MISMATCH", "Status": "✅ PASS", "Detail": "Không phát hiện lệch hàm chỉ báo `iADX` vs `iADXWilder`."})
+
+    # 5. Friday Close Guard
+    has_fri = bool(re.search(r"\b(EAQ_IsFridayCutoff|FriClose|InpFriClose|day_of_week\s*==\s*5)\b", clean, re.IGNORECASE))
+    if not has_fri:
+        checks.append({"Rule": "MQ5_NO_FRIDAY_CLOSE", "Status": "⚠️ WARN", "Detail": "[MQ5_NO_FRIDAY_CLOSE] Chưa thấy logic đóng lệnh cuối tuần (`EAQ_IsFridayCutoff` / `InpFriCloseMin`)."})
+    else:
+        checks.append({"Rule": "MQ5_NO_FRIDAY_CLOSE", "Status": "✅ PASS", "Detail": "Đã có kiểm tra đóng lệnh cuối tuần (Friday Close)."})
+
+    report_df = pd.DataFrame(checks)
+    fail_cnt = int((report_df["Status"] == "❌ FAIL").sum())
+    warn_cnt = int((report_df["Status"] == "⚠️ WARN").sum())
+    passed = (fail_cnt == 0)
+
+    badge_bg = "#0d1f14" if passed else "#2b1111"
+    badge_bd = "#2ea043" if passed else "#f85149"
+    badge_cl = "#3fb950" if passed else "#f85149"
+    badge_html = (
+        f"<div style='margin:8px 0;padding:10px 14px;background:{badge_bg};border:1px solid {badge_bd};"
+        f"border-radius:8px;color:{badge_cl};font-size:13px;font-weight:700;'>"
+        f"{'✅' if passed else '⛔'} MQL5 STATIC AUDIT ({src_label}): {'PASS' if passed else 'FAIL'} "
+        f"— FAIL: {fail_cnt} | WARN: {warn_cnt}</div>"
+    )
+    tbl_html = _eui.render_table(report_df, title=f"🛡️ MQL5 Code Audit — {src_label}", pin_baseline=False, show_html=False)
+    doc_html = _validator_doc_html(doc_txt) if not passed else ""
+    full_html = badge_html + tbl_html + doc_html
+
+    if show_html:
+        try:
+            display(HTML(full_html))
+        except Exception:
+            pass
+
+    if (not passed) and strict:
+        raise RuntimeError(
+            f"⛔ [MQ5 AUDIT FAIL — {src_label}] Phát hiện {fail_cnt} lỗi nghiêm trọng:\n"
+            + "\n".join(f"  - {it}" for it in issues)
+            + f"\n\n📖 HƯỚNG DẪN SỬA NHANH:\n{doc_txt}"
+        )
+
+    return {
+        "passed": passed,
+        "fail_count": fail_cnt,
+        "warn_count": warn_cnt,
+        "report_df": report_df,
+        "issues": issues,
+        "html": full_html,
+    }
+
 
 
