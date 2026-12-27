@@ -1071,15 +1071,27 @@ def run_stage6_standard(
 
     trades_s6 = src_df.copy()
 
-    # Đối chiếu động số lệnh với base_cur['Trades'] (chỉ khi chạy đúng auto_champion)
-    if trade_source == "auto_champion" and isinstance(base_cur, dict) and "Trades" in base_cur:
-        exp_trades = int(base_cur["Trades"])
-        if len(trades_s6) != exp_trades:
-            raise RuntimeError(
-                f"⛔ [Stage 6 Parity] Nguồn {src_label} có {len(trades_s6)} lệnh, không khớp với Base hiện tại "
-                f"'{champion_plan}' ({exp_trades} lệnh trong {os.path.basename(hist_path)}). "
-                f"Hãy chạy lại Stage 4C trước!"
-            )
+    # Đối chiếu động số lệnh & Net Profit với Global Champion (Stage 3..3Z) và base_cur
+    if trade_source == "auto_champion":
+        s3_champ = val.get_stage3_champion(ea_name=ea_name, tf=tf_name)
+        if isinstance(s3_champ, dict) and s3_champ.get("exp_id"):
+            champion_plan = str(s3_champ["exp_id"])
+            ok_s6, det_s6 = val.verify_champion_trades_synced({"colab_trades_df": trades_s6}, s3_champ)
+            if not ok_s6:
+                doc_s6 = val._VALIDATOR_FIX_DOCS.get("STAGE6_STALE_TRADES_VS_CHAMPION", "")
+                raise RuntimeError(
+                    f"⛔ [STAGE6_STALE_TRADES_VS_CHAMPION] {det_s6}\n"
+                    f"Champion Params: {s3_champ.get('params', {})}\n\n"
+                    f"📖 HƯỚNG DẪN SỬA NHANH:\n{doc_s6}"
+                )
+        elif isinstance(base_cur, dict) and "Trades" in base_cur:
+            exp_trades = int(base_cur["Trades"])
+            if len(trades_s6) != exp_trades:
+                raise RuntimeError(
+                    f"⛔ [Stage 6 Parity] Nguồn {src_label} có {len(trades_s6)} lệnh, không khớp với Base hiện tại "
+                    f"'{champion_plan}' ({exp_trades} lệnh trong {os.path.basename(hist_path)}). "
+                    f"Hãy chạy lại Stage 4C trước!"
+                )
 
     # Chuẩn hóa đầy đủ cột cho run_stage6_release
     if "PnL" not in trades_s6.columns and "Profit" in trades_s6.columns:

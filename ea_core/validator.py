@@ -32,6 +32,48 @@ DEFAULT_EXPERIMENTS_CSV_LOCAL = "/content/EA_Quant_Experiments.csv"
 _CHANGELOG_GUARD_REGISTERED = False
 _LAST_STAGE2_AUDIT: Optional[Dict[str, Any]] = None
 _STAGE3_REGISTRY: Dict[str, Dict[str, Any]] = {}
+_GLOBAL_CHAMPION_BY_KEY: Dict[str, Dict[str, Any]] = {}
+_LAST_PROMOTED_CHAMPION: Optional[Dict[str, Any]] = None
+_MIN_CHAMPION_TRADES = 30
+
+
+def _calc_date_span_days(date_from: str, date_to: str) -> int:
+    """Tính số ngày inclusive giữa date_from và date_to (trả 0 nếu thiếu hoặc lỗi định dạng)."""
+    s0 = str(date_from or "").strip()
+    s1 = str(date_to or "").strip()
+    if not s0 or not s1:
+        return 0
+    try:
+        t0 = pd.Timestamp(s0)
+        t1 = pd.Timestamp(s1)
+        if pd.isna(t0) or pd.isna(t1) or t1 < t0:
+            return 0
+        return int((t1 - t0).days) + 1
+    except Exception:
+        return 0
+
+
+def _extract_dates_from_params(params: Optional[Dict[str, Any]]) -> Tuple[str, str, int]:
+    """Trích (date_from, date_to, span_days) từ params dict hoặc fallback về khung ngày chuẩn Stage 1."""
+    p = params or {}
+    d0 = ""
+    d1 = ""
+    for k in ("DATE_FROM", "date_from", "START_DATE", "start_date", "FROM_DATE", "from_date"):
+        v = str(p.get(k, "") or "").strip()
+        if v and v.upper() != "AUTO":
+            d0 = v
+            break
+    for k in ("DATE_TO", "date_to", "END_DATE", "end_date", "TO_DATE", "to_date"):
+        v = str(p.get(k, "") or "").strip()
+        if v and v.upper() != "AUTO":
+            d1 = v
+            break
+    if not d0 or not d1:
+        proj_d0, proj_d1 = get_project_date_range()
+        d0 = d0 or proj_d0
+        d1 = d1 or proj_d1
+    return d0, d1, _calc_date_span_days(d0, d1)
+
 
 
 def _get_master_csv_path(ns: Optional[dict] = None) -> str:
@@ -269,6 +311,20 @@ _VALIDATOR_FIX_DOCS: Dict[str, str] = {
         "# Cách 1 (Tự động): gọi eui.append_stage_changelog(..., stage_num=2, summary_metrics={...}) -> tự ghi vào Registry DB!\n"
         "# Cách 2 (Trực tiếp): gọi ea_core.colab_io.log_backtest_run(ea_name=PROJECT_NAME, symbol=SYMBOL, timeframe=TARGET_TF, ...)\n"
         "# Lưu ý: đảm bảo EA_NAME / PROJECT_NAME nhất quán giữa Stage 1 và các Stage sau."
+    ),
+    "STAGE3_CHAMPION_NOT_SYNCED": (
+        "# Khi vòng Stage 3 vừa tìm ra Global Champion mới (RF cao hơn trên cùng/dài khoảng ngày & Net>0, Trades>=30):\n"
+        "# BẮT BUỘC chạy lại 1 lần `record_trades=True` cho đúng Champion đó để đồng bộ `colab_trades_df` & `BASE_PARAMS`!\n"
+        "champ = val.get_stage3_champion(ea_name=PROJECT_NAME, tf=TARGET_TF)\n"
+        "# Chạy lại simulate_bar_signals(..., record_trades=True) với champ['params'] và gán:\n"
+        "colab_trades_df = champ_trades_df\n"
+        "BASE_PARAMS = dict(champ['params'])"
+    ),
+    "STAGE6_STALE_TRADES_VS_CHAMPION": (
+        "# Stage 6 phát hiện `colab_trades_df` trong RAM KHÔNG khớp với Global Champion tốt nhất đã lưu ở Stage 3!\n"
+        "champ = val.get_stage3_champion(ea_name=PROJECT_NAME, tf=TARGET_TF)\n"
+        "print('Champion cần xuất:', champ['exp_id'], '| RF:', champ['rf'], '| Trades:', champ['trades'], '| Params:', champ['params'])\n"
+        "# Hãy chạy lại mô phỏng với `record_trades=True` bằng `champ['params']` và cập nhật `colab_trades_df` trước khi chạy Stage 6!"
     ),
 }
 
@@ -1166,6 +1222,30 @@ def enable_changelog_guard(
                 if strict:
                     raise RuntimeError(msg_reg)
 
+        # 5) Stage 3 Global Champion Sync Guard (Option 2B):
+        # Khi cell Stage 3/3B/3C... vừa promote Global Champion mới (cùng/dài khoảng ngày & RF cao hơn),
+        # bắt buộc `colab_trades_df` trong RAM phải được cập nhật bằng `record_trades=True` của Champion đó!
+        if stg_num == 3 and "# skip champion_sync_guard" not in code:
+            champ_p = _LAST_PROMOTED_CHAMPION
+            if isinstance(champ_p, dict) and float(champ_p.get("ts", 0.0)) >= cell_clock["start_ts"]:
+                ok_sync, det_sync = verify_champion_trades_synced(ip.user_ns, champ_p)
+                if not ok_sync:
+                    doc_sync = _VALIDATOR_FIX_DOCS["STAGE3_CHAMPION_NOT_SYNCED"]
+                    msg_sync = (
+                        f"⛔ [STAGE3_CHAMPION_NOT_SYNCED — {stg_label}] {det_sync}\n\n"
+                        f"📖 HƯỚNG DẪN SỬA NHANH:\n{doc_sync}"
+                    )
+                    display(HTML(
+                        f"<div style='margin:10px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+                        f"border-radius:6px;color:#ffa198;font-size:12.5px;font-family:Segoe UI,Arial,sans-serif;'>"
+                        f"<b style='color:#f85149;'>⛔ CHAMPION MỚI CHƯA ĐƯỢC ĐỒNG BỘ VÀO colab_trades_df ({stg_label})</b><br>"
+                        f"{det_sync}"
+                        f"{_validator_doc_html(doc_sync)}"
+                        f"</div>"
+                    ))
+                    if strict:
+                        raise RuntimeError(msg_sync)
+
     _pre_check_cell._ea_guard_tag = _GUARD_TAG
     _post_check_cell._ea_guard_tag = _GUARD_TAG
     ip.events.register("pre_run_cell", _pre_check_cell)
@@ -1647,7 +1727,8 @@ def log_experiment(
 
     merged.to_csv(path, index=False, encoding="utf-8-sig")
 
-    _STAGE3_REGISTRY[str(exp_id)] = {
+    d_from, d_to, span_days = _extract_dates_from_params(params)
+    rec = {
         "exp_id": str(exp_id),
         "ea_name": str(ea_name),
         "tf": str(tf),
@@ -1659,10 +1740,109 @@ def log_experiment(
         "max_dd": row["Max_DD"],
         "trades": row["Trades"],
         "winrate": row["Winrate"],
+        "date_from": d_from,
+        "date_to": d_to,
+        "span_days": int(span_days),
         "params": dict(params or {}),
         "note": str(note),
     }
+    _STAGE3_REGISTRY[str(exp_id)] = rec
+
+    # Auto-Promote Global Champion (Net_Profit > 0, Trades >= 30, RF cao hon;
+    # KHONG BAO GIO cho phep ban ngan ngay hon ghi de ban dai ngay hon!)
+    global _LAST_PROMOTED_CHAMPION
+    if row["Net_Profit"] > 0.0 and row["Trades"] >= _MIN_CHAMPION_TRADES:
+        ckey = f"{ea_name}|{tf}"
+        prev = _GLOBAL_CHAMPION_BY_KEY.get(ckey)
+        should_promote = False
+        if prev is None:
+            should_promote = True
+        else:
+            prev_span = int(prev.get("span_days", 0))
+            prev_rf = float(prev.get("rf", -1e9))
+            prev_net = float(prev.get("net_profit", -1e9))
+            if span_days > prev_span:
+                should_promote = True
+            elif span_days == prev_span:
+                if (row["RF"] > prev_rf) or (row["RF"] == prev_rf and row["Net_Profit"] > prev_net):
+                    should_promote = True
+            else:
+                # span_days < prev_span -> TUYET DOI KHONG GHI DE Champion dai ngay hon!
+                if row["RF"] > prev_rf:
+                    print(
+                        f"ℹ️ [SKIP PROMOTE] '{exp_id}' ({d_from}→{d_to}, {span_days} ngày, RF={row['RF']:.3f}) "
+                        f"ngắn hơn Global Champion '{prev['exp_id']}' ({prev.get('date_from')}→{prev.get('date_to')}, "
+                        f"{prev_span} ngày, RF={prev_rf:.3f}) — giữ nguyên Global Champion, chỉ lưu vào Registry cho Stage 4."
+                    )
+
+        if should_promote:
+            promoted_rec = dict(rec)
+            promoted_rec["ts"] = datetime.now(timezone.utc).timestamp()
+            _GLOBAL_CHAMPION_BY_KEY[ckey] = promoted_rec
+            _LAST_PROMOTED_CHAMPION = promoted_rec
+            # Tự động đồng bộ vào *_base_history.json (nếu có)
+            try:
+                update_base_history(
+                    project_notebook=f"{ea_name}.ipynb",
+                    candidate_row={
+                        "Plan": str(exp_id),
+                        "RF": row["RF"],
+                        "Net_Profit": row["Net_Profit"],
+                        "Max_DD": row["Max_DD"],
+                        "PF": row["PF"],
+                        "Trades": row["Trades"],
+                        "Winrate": row["Winrate"],
+                    },
+                    source_stage=str(category).upper(),
+                    fingerprint=f"span{span_days}d|{d_from}|{d_to}|{ea_name}|{tf}",
+                    min_trades=_MIN_CHAMPION_TRADES,
+                )
+            except Exception:
+                pass
+
     return path
+
+
+def verify_champion_trades_synced(
+    ns: dict,
+    champ: Optional[Dict[str, Any]],
+    *,
+    pnl_tol: float = 1.5,
+) -> Tuple[bool, str]:
+    """
+    Xác minh `colab_trades_df` trong `ns` có khớp số lệnh & tổng PnL với Global Champion `champ` hay không.
+    Dùng chung cho cả Stage 3 `_post_check_cell` và Stage 6 `run_stage6_standard`.
+    """
+    if not isinstance(champ, dict):
+        return True, "OK"
+
+    exp_id = str(champ.get("exp_id") or champ.get("Plan") or "Champion")
+    exp_trades = int(champ.get("trades", champ.get("Trades", 0)) or 0)
+    exp_net = float(champ.get("net_profit", champ.get("Net_Profit", 0.0)) or 0.0)
+    exp_rf = float(champ.get("rf", champ.get("RF", 0.0)) or 0.0)
+
+    df = ns.get("colab_trades_df")
+    if not isinstance(df, pd.DataFrame) or len(df) == 0:
+        return False, (
+            f"Global Champion '{exp_id}' (RF={exp_rf:.3f}, Net=${exp_net:.2f}, {exp_trades} lệnh) "
+            f"nhưng `colab_trades_df` trong RAM đang rỗng! Hãy chạy lại `record_trades=True` với `champ['params']`."
+        )
+
+    actual_trades = len(df)
+    pnl_col = "PnL" if "PnL" in df.columns else ("Profit" if "Profit" in df.columns else None)
+    actual_net = float(df[pnl_col].sum()) if pnl_col else 0.0
+
+    trades_ok = (exp_trades <= 0) or (actual_trades == exp_trades)
+    net_ok = (pnl_col is None) or (abs(actual_net - exp_net) <= pnl_tol)
+
+    if not trades_ok or not net_ok:
+        return False, (
+            f"Global Champion mới là '{exp_id}' (RF={exp_rf:.3f}, Net=${exp_net:.2f}, {exp_trades} lệnh, "
+            f"{champ.get('date_from','')}→{champ.get('date_to','')}), nhưng `colab_trades_df` trong RAM đang giữ "
+            f"dữ liệu CŨ ({actual_trades} lệnh, Net=${actual_net:.2f})! "
+            f"Hãy chạy lại 1 lần `record_trades=True` cho '{exp_id}' và gán vào `colab_trades_df`."
+        )
+    return True, f"Khớp Global Champion '{exp_id}' ({actual_trades} lệnh, Net=${actual_net:.2f})."
 
 
 def load_experiments(
@@ -2666,6 +2846,10 @@ def get_stage3_registry(
                     "params": p_obj if isinstance(p_obj, dict) else {},
                     "note": str(r.get("Note", "")),
                 }
+                _d0, _d1, _sp = _extract_dates_from_params(reg[eid]["params"])
+                reg[eid]["date_from"] = _d0
+                reg[eid]["date_to"] = _d1
+                reg[eid]["span_days"] = int(_sp)
     except Exception:
         pass
 
@@ -2674,27 +2858,52 @@ def get_stage3_registry(
             continue
         if tf and item.get("tf") and str(item["tf"]) != str(tf):
             continue
-        reg[eid] = dict(item)
+        it = dict(item)
+        if "span_days" not in it:
+            _d0, _d1, _sp = _extract_dates_from_params(it.get("params"))
+            it["date_from"] = _d0
+            it["date_to"] = _d1
+            it["span_days"] = int(_sp)
+        reg[eid] = it
     return reg
 
 
 def get_stage3_champion(
     ea_name: Optional[str] = None,
     tf: Optional[str] = None,
-    min_trades: int = 1,
+    min_trades: int = _MIN_CHAMPION_TRADES,
     csv_path: Optional[str] = None,
+    prefer_longest_span: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """
-    Trả về ứng viên tốt nhất (Global Champion theo RF cao nhất, tie-break Net_Profit)
-    trên TOÀN BỘ các nhánh Stage 3..3G đã chạy.
+    Trả về Global Champion tốt nhất trên TOÀN BỘ các nhánh Stage 3..3Z đã chạy:
+      - Điều kiện tối thiểu: Net_Profit > 0 và Trades >= min_trades (mặc định 30).
+      - Ưu tiên độ dài khoảng ngày (span_days) dài hơn trước, sau đó RF cao nhất, tie-break Net_Profit
+        -> cấu hình chạy ngắn ngày hơn KHÔNG BAO GIỜ ghi đè cấu hình chạy dài ngày hơn!
     """
     reg = get_stage3_registry(ea_name=ea_name, tf=tf, csv_path=csv_path)
-    cands = [v for v in reg.values() if int(v.get("trades", 0)) >= int(min_trades)]
+    if not reg:
+        return None
+    cands = [
+        v for v in reg.values()
+        if int(v.get("trades", 0)) >= int(min_trades) and float(v.get("net_profit", 0.0)) > 0.0
+    ]
+    if not cands:
+        cands = [v for v in reg.values() if int(v.get("trades", 0)) >= 1]
     if not cands:
         cands = list(reg.values())
-    if not cands:
-        return None
-    cands.sort(key=lambda x: (float(x.get("rf", -1e9)), float(x.get("net_profit", -1e9))), reverse=True)
+
+    if prefer_longest_span:
+        cands.sort(
+            key=lambda x: (
+                int(x.get("span_days", 0)),
+                float(x.get("rf", -1e9)),
+                float(x.get("net_profit", -1e9)),
+            ),
+            reverse=True,
+        )
+    else:
+        cands.sort(key=lambda x: (float(x.get("rf", -1e9)), float(x.get("net_profit", -1e9))), reverse=True)
     return cands[0]
 
 
