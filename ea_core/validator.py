@@ -3406,6 +3406,19 @@ def audit_mq5_source(
     else:
         checks.append({"Rule": "MQ5_NO_FRIDAY_CLOSE", "Status": "✅ PASS", "Detail": "Đã có kiểm tra đóng lệnh cuối tuần (Friday Close)."})
 
+    # 6. Enum Condition vs String .set Trap (MT5 parses string 'CROSS_DOWN' into enum as 0 = COND_OFF!)
+    enum_cond_hits = re.findall(r"\binput\s+ENUM_[A-Za-z0-9_]+\s+(Inp[A-Za-z0-9_]*Cond[A-Za-z0-9_]*)\b", clean, re.IGNORECASE)
+    if enum_cond_hits:
+        msg = (
+            f"[MQ5_ENUM_COND_SET_TRAP] Phát hiện khai báo `input ENUM_* {enum_cond_hits[0]}`! "
+            f"Khi nạp file `.set` từ Colab (xuất dạng chuỗi `CROSS_UP`/`CROSS_DOWN`), MT5 sẽ ép chuỗi về `0 = COND_OFF` (luôn PASS)! "
+            f"Hãy đổi sang `input string {enum_cond_hits[0]} = \"CROSS_UP\";` và dùng `EAQ_ParseCond(...)` trong `RiskGuard.mqh`."
+        )
+        checks.append({"Rule": "MQ5_ENUM_COND_SET_TRAP", "Status": "❌ FAIL", "Detail": msg})
+        issues.append(msg)
+    else:
+        checks.append({"Rule": "MQ5_ENUM_COND_SET_TRAP", "Status": "✅ PASS", "Detail": "Không dính bẫy `input ENUM_* Inp*Cond` khi nạp file `.set` chuỗi từ Colab."})
+
     report_df = pd.DataFrame(checks)
     fail_cnt = int((report_df["Status"] == "❌ FAIL").sum())
     warn_cnt = int((report_df["Status"] == "⚠️ WARN").sum())
