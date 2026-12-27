@@ -250,11 +250,39 @@ def _pick_static_fix_docs(issues: List[str]) -> str:
     return "\n\n".join(snippets) if snippets else _VALIDATOR_FIX_DOCS["STAGE2_"]
 
 
+def _extract_cell_stage_info(raw_cell: str, stage_re: Any = None) -> Tuple[Optional[int], str, str]:
+    """
+    Trích xuất tự động từ dòng `#@title` của block code đang chạy:
+      - `stg_num`: số nguyên Stage (vd 3) để chạy đúng các quy tắc logic
+      - `stg_label`: nhãn Stage đầy đủ theo title (vd 'Stage 3B', 'Stage 4C', 'Stage 2 & 3')
+      - `cell_title`: tiêu đề sạch sau `#@title` (bỏ `{ display-mode: ... }`)
+    """
+    if not raw_cell:
+        return None, "", ""
+    rx = stage_re or re.compile(r"^\s*#\s*@title\b.*?\bStage\s+(\d+)", re.IGNORECASE | re.MULTILINE)
+    m_stg = rx.search(raw_cell)
+    if not m_stg:
+        return None, "", ""
+    stg_num = int(m_stg.group(1)) if m_stg.lastindex else None
+
+    # Lấy nguyên dòng chứa #@title để trích nhãn Stage chính xác (vd Stage 3B, Stage 4C, Stage 2 & 3)
+    line_start = raw_cell.rfind("\n", 0, m_stg.start()) + 1
+    line_end = raw_cell.find("\n", m_stg.end())
+    title_line = raw_cell[line_start:(line_end if line_end != -1 else len(raw_cell))]
+    cell_title = re.sub(r"^\s*#\s*@title\s*", "", title_line, flags=re.IGNORECASE)
+    cell_title = re.sub(r"\{\s*display-mode\s*:[^}]*\}\s*$", "", cell_title, flags=re.IGNORECASE).strip()
+
+    m_lbl = re.search(r"\b(Stage\s+\d+(?:\s*&\s*\d+|[A-Za-z][A-Za-z0-9_.-]*)?)", cell_title, re.IGNORECASE)
+    stg_label = m_lbl.group(1).strip() if m_lbl else (f"Stage {stg_num}" if stg_num is not None else "Stage")
+    return stg_num, stg_label, cell_title
+
+
 def scan_cell_antipatterns(
     raw_cell: str,
     project_notebook: Optional[str] = None,
     stage_num: Optional[int] = None,
     known_ns: Optional[dict] = None,
+    stage_label: Optional[str] = None,
 ) -> List[str]:
     """
     Quét tĩnh AST trước khi chạy cell trên Colab để chặn các lỗi AI hay sinh ra:
@@ -457,8 +485,9 @@ def scan_cell_antipatterns(
         has_from = bool(re.search(r"\b(" + "|".join(_DATE_FROM_NAMES) + r")\b", raw_cell))
         has_to   = bool(re.search(r"\b(" + "|".join(_DATE_TO_NAMES) + r")\b", raw_cell))
         if not (has_helper or (has_from and has_to)):
+            stg_lbl = stage_label or _extract_cell_stage_info(raw_cell)[1] or f"Stage {stage_num}"
             issues.append(
-                f"[MISSING_STAGE_DATE_RANGE] Stage {stage_num} thiếu khoảng ngày (Từ ngày → Đến ngày)! "
+                f"[MISSING_STAGE_DATE_RANGE] {stg_lbl} thiếu khoảng ngày (Từ ngày → Đến ngày)! "
                 f"Mặc định toàn project là `{_PROJECT_DATE_FROM}` → `{_PROJECT_DATE_TO}` (hoặc `2024-01-01` → `2026-12-31`). "
                 f"Hãy thêm `DATE_FROM`/`DATE_TO` (`#@param`) hoặc gọi `val.get_project_date_range(globals())` "
                 f"(hoặc tắt bắt buộc trong Stage 1 bằng `require_date_range=False`)."
@@ -600,6 +629,7 @@ def verify_changelog_written(
     project_notebook: Optional[str] = None,
     require_drive_if_mounted: bool = True,
     rendered_tbl_ids: Optional[List[str]] = None,
+    stage_label: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """
     Xác minh THỰC TẾ cell Stage vừa chạy đã ghi file changelog đúng chuẩn:
@@ -607,12 +637,13 @@ def verify_changelog_written(
       2. Không dùng `df.to_html()` thô (phải dùng HTML từ `eui.render_table(...)` có class `ea-ui-tbl`).
       3. Ghi ĐẦY ĐỦ toàn bộ các bảng vừa hiển thị trên Colab (`rendered_tbl_ids`) vào Changelog HTML.
     """
+    stg_lbl = stage_label or (f"Stage {stage_num}" if stage_num is not None else "Stage ?")
     expected_proj = os.path.splitext(os.path.basename(str(project_notebook)))[0] if project_notebook else "<PROJECT_NAME>"
     expected_fmt = f"/content/drive/MyDrive/EA_Reports/{expected_proj}/{expected_proj}_changelog.html"
 
     if not isinstance(last_write, dict) or float(last_write.get("ts", 0.0)) < float(ref_ts):
         return False, (
-            f"Stage {stage_num if stage_num is not None else '?'} chưa ghi Changelog trong lần chạy này! "
+            f"{stg_lbl} chưa ghi Changelog trong lần chạy này! "
             f"Bắt buộc phải gọi `eui.append_stage_changelog(...)` để xuất ra đúng định dạng:\n"
             f"Updated Changelog:\n  - {expected_fmt}"
         )
@@ -636,7 +667,7 @@ def verify_changelog_written(
     raw_cnt = int(last_write.get("raw_table_count", 0))
     if raw_cnt > 0 and ea_cnt == 0:
         return False, (
-            f"[CHANGELOG_RAW_TO_HTML] Stage {stage_num} đang truyền `df.to_html()` thô vào `append_stage_changelog` "
+            f"[CHANGELOG_RAW_TO_HTML] {stg_lbl} đang truyền `df.to_html()` thô vào `append_stage_changelog` "
             f"thay vì HTML chuẩn từ `eui.render_table(...)` (nên bảng trong Changelog HTML bị vỡ/khác Colab)!"
         )
 
@@ -646,7 +677,7 @@ def verify_changelog_written(
         missing_cnt = len([tid for tid in ren_ids if tid not in matched])
         if missing_cnt > 0:
             return False, (
-                f"[CHANGELOG_MISSING_RENDERED_TABLES] Stage {stage_num} vừa hiển thị {len(ren_ids)} bảng trên Colab "
+                f"[CHANGELOG_MISSING_RENDERED_TABLES] {stg_lbl} vừa hiển thị {len(ren_ids)} bảng trên Colab "
                 f"nhưng chỉ ghi {len(ren_ids) - missing_cnt}/{len(ren_ids)} bảng vào Changelog HTML (thiếu {missing_cnt} bảng)! "
                 f"Hãy cộng dồn toàn bộ HTML trả về từ `eui.render_table(...)` (vd `h1 + h2 + h3`) vào `result_table_html`."
             )
@@ -675,7 +706,7 @@ def verify_changelog_written(
                                 _vs = str(_v or "").strip()
                                 if _vs and _vs.upper() not in ("AUTO", "NONE", "N/A") and _vs.lower() not in valid_plans:
                                     return False, (
-                                        f"[CHANGELOG_BASE_REF_MISMATCH] Stage {stage_num} ghi `{_k}={_vs!r}` vào Changelog "
+                                        f"[CHANGELOG_BASE_REF_MISMATCH] {stg_lbl} ghi `{_k}={_vs!r}` vào Changelog "
                                         f"nhưng Base thực tế trong `{os.path.basename(hist_path)}` là `{cur_plan}`! "
                                         f"Hãy đọc động từ `base_state['current']['Plan']` thay vì gán cứng."
                                     )
@@ -714,6 +745,7 @@ def verify_trades_within_date_range(
     date_to: Optional[str],
     stage_num: Optional[int] = None,
     df_name: str = "colab_trades_df",
+    stage_label: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """
     Xác minh THỰC TẾ các lệnh trong `trades_df` có `Open_Time_UTC` nằm gọn trong `[date_from, date_to]`.
@@ -754,8 +786,9 @@ def verify_trades_within_date_range(
         n_tot = len(ts_ser)
         t_min = ts_ser.min().strftime("%Y-%m-%d %H:%M")
         t_max = ts_ser.max().strftime("%Y-%m-%d %H:%M")
+        stg_lbl = stage_label or (f"Stage {stage_num}" if stage_num is not None else "Stage ?")
         return False, (
-            f"[TRADES_OUT_OF_DATE_RANGE] Stage {stage_num if stage_num is not None else '?'} khai báo khoảng ngày "
+            f"[TRADES_OUT_OF_DATE_RANGE] {stg_lbl} khai báo khoảng ngày "
             f"`{d0 or '...'} → {d1 or '...'}` nhưng `{df_name}` có **{n_out}/{n_tot} lệnh nằm ngoài khoảng này** "
             f"(thực tế: `{t_min} → {t_max}`)! Biến `date_from`/`date_to` đang chỉ ghi làm cảnh mà chưa lọc `bar_sig` / dữ liệu backtest."
         )
@@ -843,26 +876,32 @@ def enable_changelog_guard(
         if not enable_static_guard:
             return
         code = (getattr(info, "raw_cell", "") or "")
-        m_stg = stage_re.search(code)
-        if not m_stg:
+        stg_num, stg_label, cell_title = _extract_cell_stage_info(code, stage_re)
+        if stg_num is None and not stg_label:
             return
-        stg_num = int(m_stg.group(1)) if m_stg.lastindex else None
         proj_nb = ip.user_ns.get("PROJECT_NOTEBOOK")
-        issues = scan_cell_antipatterns(code, project_notebook=proj_nb, stage_num=stg_num, known_ns=ip.user_ns)
+        issues = scan_cell_antipatterns(
+            code, project_notebook=proj_nb, stage_num=stg_num, known_ns=ip.user_ns, stage_label=stg_label
+        )
         if issues:
             doc_txt = _pick_static_fix_docs(issues)
             li_html = "".join(f"<li style='margin:3px 0;'>{it}</li>" for it in issues)
+            title_sub = (
+                f"<div style='color:#d29922;font-size:11.5px;margin-top:2px;'>Block: {cell_title}</div>"
+                if cell_title and cell_title.lower() != stg_label.lower() else ""
+            )
             display(HTML(
                 f"<div style='margin:8px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
                 f"border-radius:6px;color:#ffa198;font-size:12.5px;'>"
-                f"<b style='color:#f85149;'>🛡️ STAGE 1 STATIC GUARD PHÁT HIỆN {len(issues)} LỖI CODE TRƯỚC KHI CHẠY:</b>"
+                f"<b style='color:#f85149;'>🛡️ VALIDATOR STATIC GUARD [{stg_label}] PHÁT HIỆN {len(issues)} LỖI CODE TRƯỚC KHI CHẠY:</b>"
+                f"{title_sub}"
                 f"<ul style='margin:6px 0 0 18px;padding:0;'>{li_html}</ul>"
                 f"{_validator_doc_html(doc_txt)}"
                 f"</div>"
             ))
             if strict:
                 raise RuntimeError(
-                    "⛔ [STAGE 1 STATIC GUARD] Chặn chạy cell vì phát hiện lỗi hardcode/logic:\n"
+                    f"⛔ [VALIDATOR STATIC GUARD — {stg_label}] Chặn chạy cell ({cell_title or stg_label}) vì phát hiện lỗi hardcode/logic:\n"
                     + "\n".join(f"  - {it}" for it in issues)
                     + f"\n\n📖 HƯỚNG DẪN SỬA NHANH:\n{doc_txt}"
                 )
@@ -870,16 +909,15 @@ def enable_changelog_guard(
         # Kiểm tra CHART_OVERLAYS ngay trước khi chạy Stage 6 Release
         if stg_num == 6 and ("run_stage6_standard" in code or "run_stage6_release" in code):
             if "series_dict=" not in code and "chart_overlays=" not in code:
-                validate_chart_overlays(ip.user_ns, strict=strict, stage_name="Stage 6 Release")
+                validate_chart_overlays(ip.user_ns, strict=strict, stage_name=f"{stg_label} Release")
 
     def _post_check_cell(result):
         code = (getattr(result.info, "raw_cell", "") or "")
         if result.error_in_exec is not None or result.error_before_exec is not None:
             return
-        m_stg = stage_re.search(code)
-        if not m_stg:
+        stg_num, stg_label, cell_title = _extract_cell_stage_info(code, stage_re)
+        if stg_num is None and not stg_label:
             return
-        stg_num = int(m_stg.group(1)) if m_stg.lastindex else None
 
         # 1) Runtime Stage 2 Logic Audit Guard (bắt buộc chạy audit_stage2_trades có cột Audit & Chart)
         if (
@@ -890,11 +928,11 @@ def enable_changelog_guard(
             ok_aud, det_aud = verify_stage2_audit_ran(_LAST_STAGE2_AUDIT, ref_ts=cell_clock["start_ts"])
             if not ok_aud:
                 doc_aud = _VALIDATOR_FIX_DOCS["MISSING_STAGE2_LOGIC_AUDIT"]
-                msg_aud = f"⛔ [VALIDATOR STAGE 2 AUDIT GUARD] {det_aud}\n\n📖 HƯỚNG DẪN SỬA NHANH:\n{doc_aud}"
+                msg_aud = f"⛔ [VALIDATOR AUDIT GUARD — {stg_label}] {det_aud}\n\n📖 HƯỚNG DẪN SỬA NHANH:\n{doc_aud}"
                 display(HTML(
                     f"<div style='margin:10px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
                     f"border-radius:6px;color:#ffa198;font-size:12.5px;font-family:Segoe UI,Arial,sans-serif;'>"
-                    f"<b style='color:#f85149;'>⛔ STAGE 2 THIẾU LOGIC AUDIT & CỘT CHART</b><br>"
+                    f"<b style='color:#f85149;'>⛔ {stg_label.upper()} THIẾU LOGIC AUDIT & CỘT CHART</b><br>"
                     f"{det_aud.replace(chr(10), '<br>')}"
                     f"{_validator_doc_html(doc_aud)}"
                     f"</div>"
@@ -915,14 +953,15 @@ def enable_changelog_guard(
             stage_num=stg_num,
             project_notebook=proj_nb,
             rendered_tbl_ids=ren_ids,
+            stage_label=stg_label,
         )
         if not ok:
             doc_txt = _VALIDATOR_FIX_DOCS["CHANGELOG_GUARD"]
-            msg = f"⛔ [VALIDATOR CHANGELOG GUARD] {detail}\n\n📖 HƯỚNG DẪN SỬA NHANH:\n{doc_txt}"
+            msg = f"⛔ [VALIDATOR CHANGELOG GUARD — {stg_label}] {detail}\n\n📖 HƯỚNG DẪN SỬA NHANH:\n{doc_txt}"
             display(HTML(
                 f"<div style='margin:10px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
                 f"border-radius:6px;color:#ffa198;font-size:12.5px;font-family:Segoe UI,Arial,sans-serif;'>"
-                f"<b style='color:#f85149;'>⛔ THIẾU GHI CHANGELOG HTML (Stage {stg_num})</b><br>"
+                f"<b style='color:#f85149;'>⛔ THIẾU GHI CHANGELOG HTML ({stg_label})</b><br>"
                 f"{detail.replace(chr(10), '<br>')}"
                 f"{_validator_doc_html(doc_txt)}"
                 f"</div>"
@@ -942,15 +981,15 @@ def enable_changelog_guard(
             for _df_key in ("colab_trades_df", "trades_df", "trades_s6", "b1_oos_trades_df", "live_oos_trades_df"):
                 if _df_key in code and isinstance(ip.user_ns.get(_df_key), pd.DataFrame) and len(ip.user_ns[_df_key]) > 0:
                     ok_dt, det_dt = verify_trades_within_date_range(
-                        ip.user_ns[_df_key], _d0, _d1, stage_num=stg_num, df_name=_df_key
+                        ip.user_ns[_df_key], _d0, _d1, stage_num=stg_num, df_name=_df_key, stage_label=stg_label
                     )
                     if not ok_dt:
                         doc_dt = _VALIDATOR_FIX_DOCS["TRADES_OUT_OF_DATE_RANGE"]
-                        msg_dt = f"⛔ [VALIDATOR DATE-RANGE GUARD] {det_dt}\n\n📖 HƯỚNG DẪN SỬA NHANH:\n{doc_dt}"
+                        msg_dt = f"⛔ [VALIDATOR DATE-RANGE GUARD — {stg_label}] {det_dt}\n\n📖 HƯỚNG DẪN SỬA NHANH:\n{doc_dt}"
                         display(HTML(
                             f"<div style='margin:10px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
                             f"border-radius:6px;color:#ffa198;font-size:12.5px;font-family:Segoe UI,Arial,sans-serif;'>"
-                            f"<b style='color:#f85149;'>⛔ LỆNH NẰM NGOÀI KHOẢNG NGÀY KHAI BÁO (Stage {stg_num})</b><br>"
+                            f"<b style='color:#f85149;'>⛔ LỆNH NẰM NGOÀI KHOẢNG NGÀY KHAI BÁO ({stg_label})</b><br>"
                             f"{det_dt}"
                             f"{_validator_doc_html(doc_dt)}"
                             f"</div>"
