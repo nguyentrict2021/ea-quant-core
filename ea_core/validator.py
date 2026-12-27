@@ -213,6 +213,13 @@ _VALIDATOR_FIX_DOCS: Dict[str, str] = {
         "# Muốn tắt bắt buộc cho toàn project (CHỈ được cấu hình trong Stage 1):\n"
         "# val.enable_changelog_guard(strict=STRICT_GUARD, require_date_range=False)"
     ),
+    "TRADES_OUT_OF_DATE_RANGE": (
+        "# PHẢI lọc tín hiệu `bar_sig` theo [DATE_FROM, DATE_TO] (vẫn giữ nguyên nến trước DATE_FROM để warm-up EMA/ADX/BB):\n"
+        "ts_d0_ms = int(pd.Timestamp(DATE_FROM, tz='UTC').value // 1_000_000)\n"
+        "ts_d1_ms = int((pd.Timestamp(DATE_TO, tz='UTC') + pd.Timedelta(days=1) - pd.Timedelta(milliseconds=1)).value // 1_000_000)\n"
+        "bar_sig[(bar_t < ts_d0_ms) | (bar_t > ts_d1_ms)] = 0\n"
+        "# Sau đó mới truyền `bar_sig` vào `simulate_bar_signals(...)`!"
+    ),
 }
 
 _BASE_REF_KEY_NAMES = (
@@ -701,6 +708,60 @@ def verify_stage2_audit_ran(
     return True, f"PASS ({n_total} trades audited, {n_charts} sample charts)"
 
 
+def verify_trades_within_date_range(
+    trades_df: Optional[pd.DataFrame],
+    date_from: Optional[str],
+    date_to: Optional[str],
+    stage_num: Optional[int] = None,
+    df_name: str = "colab_trades_df",
+) -> Tuple[bool, str]:
+    """
+    Xác minh THỰC TẾ các lệnh trong `trades_df` có `Open_Time_UTC` nằm gọn trong `[date_from, date_to]`.
+    Chặn lỗi khai báo `date_from`/`date_to` làm cảnh trong `inputs_dict` nhưng không lọc `bar_sig`/dữ liệu chạy backtest.
+    """
+    if trades_df is None or not isinstance(trades_df, pd.DataFrame) or len(trades_df) == 0:
+        return True, "SKIP (empty trades_df)"
+    d0 = str(date_from or "").strip()
+    d1 = str(date_to or "").strip()
+    if not d0 and not d1:
+        return True, "SKIP (no date bounds)"
+
+    low = {c.lower().strip(): c for c in trades_df.columns}
+    o_col = next((low[k] for k in ("open_time_utc", "open_time", "entry_time", "time") if k in low), None)
+    if not o_col:
+        return True, "SKIP (no Open_Time column)"
+
+    ts_ser = pd.to_datetime(trades_df[o_col], errors="coerce")
+    if getattr(ts_ser.dt, "tz", None) is not None:
+        ts_ser = ts_ser.dt.tz_convert("UTC").dt.tz_localize(None)
+    ts_ser = ts_ser.dropna()
+    if len(ts_ser) == 0:
+        return True, "SKIP (no valid timestamps)"
+
+    ts_d0 = pd.to_datetime(d0, errors="coerce") if d0 else pd.NaT
+    ts_d1 = pd.to_datetime(d1, errors="coerce") if d1 else pd.NaT
+    if pd.notna(ts_d1) and ts_d1.hour == 0 and ts_d1.minute == 0 and ts_d1.second == 0:
+        ts_d1 = ts_d1 + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+
+    out_mask = pd.Series(False, index=ts_ser.index)
+    if pd.notna(ts_d0):
+        out_mask = out_mask | (ts_ser < ts_d0)
+    if pd.notna(ts_d1):
+        out_mask = out_mask | (ts_ser > ts_d1)
+
+    n_out = int(out_mask.sum())
+    if n_out > 0:
+        n_tot = len(ts_ser)
+        t_min = ts_ser.min().strftime("%Y-%m-%d %H:%M")
+        t_max = ts_ser.max().strftime("%Y-%m-%d %H:%M")
+        return False, (
+            f"[TRADES_OUT_OF_DATE_RANGE] Stage {stage_num if stage_num is not None else '?'} khai báo khoảng ngày "
+            f"`{d0 or '...'} → {d1 or '...'}` nhưng `{df_name}` có **{n_out}/{n_tot} lệnh nằm ngoài khoảng này** "
+            f"(thực tế: `{t_min} → {t_max}`)! Biến `date_from`/`date_to` đang chỉ ghi làm cảnh mà chưa lọc `bar_sig` / dữ liệu backtest."
+        )
+    return True, f"PASS ({len(ts_ser)} trades within {d0} → {d1})"
+
+
 def enable_changelog_guard(
     stage_pattern: str = r"^\s*#\s*@title\b.*?\bStage\s+(\d+)",
     required_call: str = "append_stage_changelog",
@@ -868,6 +929,35 @@ def enable_changelog_guard(
             ))
             if strict:
                 raise RuntimeError(msg)
+
+        # 3) Runtime Date-Range Enforcement: xác minh lệnh sinh ra thực sự nằm trong [date_from, date_to]
+        if _REQUIRE_DATE_RANGE and stg_num is not None and stg_num >= 2 and "# skip date_range_guard" not in code:
+            in_d = (last_w.get("inputs_dict") or {}) if isinstance(last_w, dict) else {}
+            _d0 = next((str(in_d[k]).strip() for k in _DATE_FROM_NAMES if k in in_d and str(in_d[k] or "").strip()), "")
+            _d1 = next((str(in_d[k]).strip() for k in _DATE_TO_NAMES if k in in_d and str(in_d[k] or "").strip()), "")
+            if not _d0 or not _d1:
+                _ns_d0, _ns_d1 = get_project_date_range(ip.user_ns)
+                _d0 = _d0 or _ns_d0
+                _d1 = _d1 or _ns_d1
+            for _df_key in ("colab_trades_df", "trades_df", "trades_s6", "b1_oos_trades_df", "live_oos_trades_df"):
+                if _df_key in code and isinstance(ip.user_ns.get(_df_key), pd.DataFrame) and len(ip.user_ns[_df_key]) > 0:
+                    ok_dt, det_dt = verify_trades_within_date_range(
+                        ip.user_ns[_df_key], _d0, _d1, stage_num=stg_num, df_name=_df_key
+                    )
+                    if not ok_dt:
+                        doc_dt = _VALIDATOR_FIX_DOCS["TRADES_OUT_OF_DATE_RANGE"]
+                        msg_dt = f"⛔ [VALIDATOR DATE-RANGE GUARD] {det_dt}\n\n📖 HƯỚNG DẪN SỬA NHANH:\n{doc_dt}"
+                        display(HTML(
+                            f"<div style='margin:10px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+                            f"border-radius:6px;color:#ffa198;font-size:12.5px;font-family:Segoe UI,Arial,sans-serif;'>"
+                            f"<b style='color:#f85149;'>⛔ LỆNH NẰM NGOÀI KHOẢNG NGÀY KHAI BÁO (Stage {stg_num})</b><br>"
+                            f"{det_dt}"
+                            f"{_validator_doc_html(doc_dt)}"
+                            f"</div>"
+                        ))
+                        if strict:
+                            raise RuntimeError(msg_dt)
+                    break
 
     _pre_check_cell._ea_guard_tag = _GUARD_TAG
     _post_check_cell._ea_guard_tag = _GUARD_TAG
@@ -1863,6 +1953,8 @@ def audit_stage2_trades(
     tp_rr: float = 2.0,
     sess_start_min: int = 65,
     sess_end_min: int = 1435,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
     max_sample_charts: int = 6,
     strict: bool = True,
     auto_vision_qa: bool = False,
@@ -1924,6 +2016,19 @@ def audit_stage2_trades(
     viol_indices: List[int] = []
     prev_close_ms = -1
 
+    d0_ms = -1
+    d1_ms = -1
+    if date_from and str(date_from).strip():
+        _ts0 = pd.to_datetime(str(date_from).strip(), utc=True, errors="coerce")
+        if pd.notna(_ts0):
+            d0_ms = int(_ts0.value // 1_000_000)
+    if date_to and str(date_to).strip():
+        _ts1 = pd.to_datetime(str(date_to).strip(), utc=True, errors="coerce")
+        if pd.notna(_ts1):
+            if _ts1.hour == 0 and _ts1.minute == 0 and _ts1.second == 0:
+                _ts1 = _ts1 + pd.Timedelta(days=1) - pd.Timedelta(milliseconds=1)
+            d1_ms = int(_ts1.value // 1_000_000)
+
     for i in range(len(df)):
         row_v: List[str] = []
         d = int(df.at[i, "Dir"])
@@ -1944,6 +2049,10 @@ def audit_stage2_trades(
         cmin = (oms // 60_000) % 1440
         if dow_i > 4 or cmin < int(sess_start_min) or cmin >= int(sess_end_min):
             row_v.append(f"SESSION(dow={dow_i}, min={cmin})")
+
+        # 2B. Date Range check (khi truyền date_from / date_to)
+        if (d0_ms > 0 and oms < d0_ms) or (d1_ms > 0 and oms > d1_ms):
+            row_v.append(f"OUT_OF_DATE_RANGE({date_from or '...'}..{date_to or '...'})")
 
         # 3. SL/TP Geometry & RR check
         if d == 1:
