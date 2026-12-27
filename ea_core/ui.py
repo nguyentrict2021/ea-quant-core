@@ -38,6 +38,15 @@ def get_colab_notebook_name(default: str = "EA_Project.ipynb") -> str:
     return default
 
 
+_ACTIVE_MQ5_SPEC: Optional[Dict[str, Any]] = None
+
+
+def register_mq5_spec(spec: Optional[Dict[str, Any]]) -> None:
+    """Đăng ký StrategySpec dùng chung để mọi bảng có cột .set tự động sinh cột tải ⬇️ .mq5."""
+    global _ACTIVE_MQ5_SPEC
+    _ACTIVE_MQ5_SPEC = dict(spec) if isinstance(spec, dict) else None
+
+
 def make_set_link(filename: str, text_content: str, label: str = "⬇️ .set") -> str:
     """Tạo link tải file .set (base64) hiển thị gọn trong ô bảng."""
     b64 = base64.b64encode(text_content.encode("utf-8")).decode("ascii")
@@ -45,6 +54,107 @@ def make_set_link(filename: str, text_content: str, label: str = "⬇️ .set") 
         f'<a style="color:#00e5ff;font-weight:600;text-decoration:none;white-space:nowrap;" '
         f'download="{filename}" href="data:text/plain;base64,{b64}">{label}</a>'
     )
+
+
+def make_mq5_link(filename: str, mq5_content: str, label: str = "⬇️ .mq5") -> str:
+    """Tạo link tải file .mq5 (base64) đã qua Validator, hiển thị ngay cạnh cột .set."""
+    b64 = base64.b64encode(mq5_content.encode("utf-8")).decode("ascii")
+    return (
+        f'<a style="color:#3fb950;font-weight:600;text-decoration:none;white-space:nowrap;" '
+        f'download="{filename}" href="data:text/plain;base64,{b64}">{label}</a>'
+    )
+
+
+def _auto_attach_mq5_column(
+    df: pd.DataFrame,
+    mq5_spec: Optional[Dict[str, Any]] = None,
+) -> pd.DataFrame:
+    """
+    Tự động phát hiện cột chứa link `.set` (`Set_File` / `Setting` / `Set`) và chèn thêm
+    cột `MQ5_File` ngay bên cạnh, sinh file `.mq5` chuẩn 100% Validator cho từng dòng.
+    """
+    if df is None or df.empty:
+        return df
+    existing_mq5 = [c for c in df.columns if str(c).strip().lower() in ("mq5_file", "mq5", "ea_file")]
+    if existing_mq5:
+        return df
+
+    set_col = None
+    for cand in ("Set_File", "Setting", "Settings", "Set"):
+        if cand in df.columns:
+            set_col = cand
+            break
+    if set_col is None:
+        return df
+
+    # Chỉ chèn nếu thực sự có ít nhất 1 ô chứa link base64 .set
+    has_set_link = any(isinstance(v, str) and "base64," in v for v in df[set_col].tolist())
+    if not has_set_link:
+        return df
+
+    from . import mq5_gen as _mq5
+
+    active_spec = mq5_spec if isinstance(mq5_spec, dict) else _ACTIVE_MQ5_SPEC
+    mq5_cells: List[str] = []
+
+    for idx, row in df.iterrows():
+        cell = row[set_col]
+        set_fn, row_params = _mq5.extract_set_from_html_link(cell)
+        if not row_params:
+            mq5_cells.append("—")
+            continue
+
+        variant = ""
+        for vc in ("Variant", "Plan", "Strategy"):
+            if vc in df.columns and pd.notnull(row[vc]):
+                variant = str(row[vc]).strip()
+                break
+        if not variant and set_fn:
+            variant = os.path.splitext(os.path.basename(set_fn))[0]
+        if not variant:
+            variant = f"Row{idx}"
+
+        ea_name = str((active_spec or {}).get("ea_name") or "").strip()
+        if not ea_name and set_fn:
+            stem = os.path.splitext(os.path.basename(set_fn))[0]
+            if variant and stem.endswith("_" + variant):
+                ea_name = stem[: -(len(variant) + 1)]
+            elif variant and stem == variant:
+                ea_name = "EA"
+            else:
+                ea_name = stem
+        if not ea_name:
+            ea_name = "EA_AutoGen"
+
+        tf_val = str((active_spec or {}).get("tf") or "").strip()
+        if not tf_val and "TF" in df.columns and pd.notnull(row["TF"]):
+            tf_val = str(row["TF"]).strip()
+        if not tf_val:
+            tf_val = str(row_params.get("InpTimeframe") or "M5").replace("PERIOD_", "")
+
+        sym_val = str((active_spec or {}).get("symbol") or row_params.get("InpSymbol") or "XAUUSD")
+
+        try:
+            gen = _mq5.generate_mq5(
+                row_params,
+                ea_name=ea_name,
+                variant=variant,
+                symbol=sym_val,
+                tf=tf_val,
+                spec=active_spec,
+                strict_audit=True,
+                show_audit_html=False,
+            )
+            mq5_fn = os.path.splitext(os.path.basename(set_fn))[0] + ".mq5" if set_fn else gen["filename"]
+            mq5_cells.append(make_mq5_link(mq5_fn, gen["code"]))
+        except Exception as exc:
+            err_title = str(exc).splitlines()[0].replace('"', "'")[:180]
+            mq5_cells.append(f'<span style="color:#f85149;font-weight:600;" title="{err_title}">⚠️ Audit Fail</span>')
+
+    out = df.copy()
+    insert_pos = list(out.columns).index(set_col) + 1
+    out.insert(insert_pos, "MQ5_File", mq5_cells)
+    return out
 
 
 def add_ab_deltas(
@@ -158,7 +268,7 @@ TRADES_COL_ALIASES = {
 }
 
 STANDARD_SUMMARY_COLUMNS = [
-    "Plan", "TF", "Net_USD", "Max_DD", "RF", "PF", "Trades", "WR_%", "Setting", "Max_Loss_$",
+    "Plan", "TF", "Net_USD", "Max_DD", "RF", "PF", "Trades", "WR_%", "Setting", "MQ5_File", "Max_Loss_$",
 ]
 STANDARD_SUMMARY_REQUIRED = ["Net_USD", "Max_DD", "RF", "PF", "Trades"]
 SUMMARY_COL_ALIASES = {
@@ -281,6 +391,8 @@ def render_summary_table(
     strict_schema: bool = True,
     pin_baseline: bool = True,
     show_html: bool = True,
+    auto_mq5: bool = True,
+    mq5_spec: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Render bảng tổng hợp hiệu suất / A-B theo đúng chuẩn `STANDARD_SUMMARY_COLUMNS`."""
     work = validate_table_schema(df, "summary", auto_normalize=auto_normalize, strict=strict_schema)
@@ -290,6 +402,8 @@ def render_summary_table(
         subtitle=subtitle,
         pin_baseline=pin_baseline,
         show_html=show_html,
+        auto_mq5=auto_mq5,
+        mq5_spec=mq5_spec,
     )
 
 
@@ -308,22 +422,33 @@ def render_table(
     schema: Optional[str] = None,
     auto_normalize_schema: bool = True,
     strict_schema: bool = True,
+    auto_mq5: bool = True,
+    mq5_spec: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     Render bảng dark-mode dùng chung cho mọi Stage trên Colab & Changelog HTML.
     - pin_baseline=True: khóa dòng BASELINE (A) luôn ở hàng 1 (khi mở & khi sắp xếp).
     - sortable=True: hiển thị 2 mũi tên nhỏ ▲▼ trên header để bấm sắp xếp tăng/giảm.
     - schema: 'trades' hoặc 'summary' để tự động chuẩn hóa & kiểm duyệt tên cột.
+    - auto_mq5=True: khi bảng có cột chứa link `.set` (`Set_File`/`Setting`), tự động sinh thêm
+      cột `MQ5_File` (nút `⬇️ .mq5` đã qua Validator) ngay bên cạnh.
     """
     work = df.copy()
+    if auto_mq5:
+        work = _auto_attach_mq5_column(work, mq5_spec=mq5_spec)
     if schema:
         work = validate_table_schema(work, schema, auto_normalize=auto_normalize_schema, strict=strict_schema)
     if col_order:
         keep = [c for c in col_order if c in work.columns]
+        if "MQ5_File" in work.columns and "MQ5_File" not in keep:
+            for sc in ("Set_File", "Setting", "Settings", "Set"):
+                if sc in keep:
+                    keep.insert(keep.index(sc) + 1, "MQ5_File")
+                    break
         work = work[keep]
 
-    left_set   = set(left_cols or ["Plan", "Strategy", "Mô_tả", "Verdict", "Stats_Verdict", "Reason", "Type", "Open_Time", "Close_Time"])
-    center_set = set(center_cols or ["#", "Setting", "Link", "TF"])
+    left_set   = set(left_cols or ["Plan", "Strategy", "Variant", "Mô_tả", "Note", "Verdict", "Stats_Verdict", "Reason", "Type", "Open_Time", "Close_Time"])
+    center_set = set(center_cols or ["#", "Setting", "Set_File", "MQ5_File", "MQ5", "Link", "TF"])
     wrap_set   = set(wrap_cols or ["Mô_tả"])
     fmt_map    = fmt_map or {}
 

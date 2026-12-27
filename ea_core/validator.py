@@ -3415,8 +3415,8 @@ def audit_mq5_source(
         else:
             checks.append({"Rule": "MQ5_VIRT_SL_SENT_TO_BROKER", "Status": "✅ PASS", "Detail": f"Đã có Hard Cap SL (${hard_sl_cap_usd:.0f}) + đóng Virtual SL theo nến đóng."})
 
-    # 2. Look-Ahead bar 0 check
-    la_hits = re.findall(r"\b(CopyBuffer\s*\([^;]+,\s*0\s*,\s*1\s*,|i(?:Close|High|Low|Open)\s*\([^;]+,\s*0\s*\))", clean)
+    # 2. Look-Ahead bar 0 check (CopyBuffer 3rd arg start_pos == 0, or iClose/iHigh/iLow/iOpen shift == 0)
+    la_hits = re.findall(r"\b(CopyBuffer\s*\(\s*[^,]+,\s*[^,]+,\s*0\s*,|i(?:Close|High|Low|Open)\s*\([^;]+,\s*0\s*\))", clean)
     if la_hits:
         msg = f"[MQ5_LOOKAHEAD_BAR0] Phát hiện đọc giá/chỉ báo ở bar 0 (`{la_hits[0][:50]}`) — nguy cơ Look-Ahead! Hãy dùng shift >= 1 (nến đã đóng)."
         checks.append({"Rule": "MQ5_LOOKAHEAD_BAR0", "Status": "❌ FAIL", "Detail": msg})

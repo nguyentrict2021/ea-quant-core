@@ -1,0 +1,950 @@
+from __future__ import annotations
+
+import base64
+import html as _html
+import os
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+
+# ==============================================================================
+# 1. PARSE .SET TEXT & HTML DOWNLOAD LINKS (FOR 1:1 PARAM SYNC)
+# ==============================================================================
+def _coerce_set_val(raw: str) -> Any:
+    s = raw.strip()
+    if "||" in s:
+        s = s.split("||", 1)[0].strip()
+    low = s.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    try:
+        if re.fullmatch(r"[-+]?\d+", s):
+            return int(s)
+        if re.fullmatch(r"[-+]?(?:\d+\.\d*|\.\d+)(?:[eE][-+]?\d+)?", s):
+            return float(s)
+    except Exception:
+        pass
+    return s
+
+
+def parse_set_text(set_text: str) -> Dict[str, Any]:
+    """Parse MT5 .set file content into a clean dict of {InpKey: typed_value}."""
+    out: Dict[str, Any] = {}
+    if not set_text:
+        return out
+    for line in str(set_text).splitlines():
+        ln = line.strip()
+        if not ln or ln.startswith(";") or ln.startswith("#") or "=" not in ln:
+            continue
+        k, v = ln.split("=", 1)
+        key = k.strip()
+        if key:
+            out[key] = _coerce_set_val(v)
+    return out
+
+
+def extract_set_from_html_link(cell_html: Any) -> Tuple[Optional[str], Dict[str, Any]]:
+    """
+    Extract (filename, params_dict) from a base64 `<a download="...set" href="data:...;base64,...">`
+    cell rendered by `ea_core.ui.make_set_link`.
+    """
+    if not isinstance(cell_html, str) or "base64," not in cell_html:
+        return None, {}
+    m_fn = re.search(r'download=["\']([^"\']+)["\']', cell_html)
+    m_b64 = re.search(r'base64,([A-Za-z0-9+/=\s]+)["\']', cell_html)
+    if not m_b64:
+        return (m_fn.group(1) if m_fn else None), {}
+    try:
+        b64_clean = re.sub(r"\s+", "", _html.unescape(m_b64.group(1)))
+        raw_bytes = base64.b64decode(b64_clean)
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw_bytes.decode("utf-16", errors="ignore")
+        return (m_fn.group(1) if m_fn else None), parse_set_text(text)
+    except Exception:
+        return (m_fn.group(1) if m_fn else None), {}
+
+
+def _pget(params: Dict[str, Any], keys: Tuple[str, ...], default: Any) -> Any:
+    """Case-insensitive lookup across candidate parameter names."""
+    low_map = {k.lower(): v for k, v in params.items()}
+    for k in keys:
+        if k in params:
+            return params[k]
+        if k.lower() in low_map:
+            return low_map[k.lower()]
+    return default
+
+
+def _mql_bool(v: Any) -> str:
+    return "true" if bool(v) else "false"
+
+
+def _mql_str(v: Any) -> str:
+    s = str(v).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{s}"'
+
+
+def _mql_tf(tf_str: str) -> str:
+    t = str(tf_str or "M5").strip().upper()
+    if t.startswith("PERIOD_"):
+        return t
+    return f"PERIOD_{t}"
+
+
+def _sanitize_ident(name: str, default: str = "EA_AutoGen") -> str:
+    s = re.sub(r"[^A-Za-z0-9_]+", "_", str(name or "").strip()).strip("_")
+    return s or default
+
+
+# ==============================================================================
+# 2. AUTO-DETECT STRATEGY PRESET FROM PARAMS / SPEC
+# ==============================================================================
+def detect_preset(params: Dict[str, Any], spec: Optional[Dict[str, Any]] = None) -> str:
+    if spec and spec.get("preset"):
+        return str(spec["preset"]).strip().lower()
+    if spec and spec.get("custom_signal_mql5"):
+        return "hybrid"
+    if spec and (spec.get("buy_rules") or spec.get("sell_rules")):
+        return "declarative"
+
+    keys_l = {k.lower() for k in params.keys()}
+    if (
+        any("bbw" in k or "squeeze" in k for k in keys_l)
+        and any("adx" in k for k in keys_l)
+    ) or ({"inpbbperiod", "inpadxperiod"} <= keys_l):
+        return "bbwidth_adx"
+    if any("stperiod" in k or "supertrend" in k or "st_period" in k for k in keys_l):
+        return "supertrend_vwap"
+    if any("vwap" in k for k in keys_l) and any("ema" in k or "swing" in k for k in keys_l):
+        return "vwap_ema_retest"
+    return "hybrid"
+
+
+# ==============================================================================
+# 3. SHARED MQL5 BLOCKS (100% VALIDATOR COMPLIANT)
+# ==============================================================================
+def _render_common_manage_block(tf_enum: str) -> str:
+    return f"""//+------------------------------------------------------------------+
+//| Manage Open Position: FriClose + BarClose VirtSL + Optional BE   |
+//| (Broker Hard Cap SL handles intrabar protection automatically)   |
+//+------------------------------------------------------------------+
+void ManageOpenPosition(bool isNewBar)
+{{
+   ulong ticket = 0;
+   ENUM_POSITION_TYPE posType;
+   double openPrice = 0, curSL = 0, curTP = 0;
+   if(!EAQ_HasOpenPosition(_Symbol, InpMagicNumber, ticket, posType, openPrice, curSL, curTP))
+   {{
+      g_virtSL = 0.0;
+      return;
+   }}
+
+   if(!EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin))
+      return;
+
+   // 1. Friday Close Cutoff
+   if(EAQ_IsFridayCutoff(InpFriCloseMin))
+   {{
+      trade.PositionClose(ticket);
+      return;
+   }}
+
+   // 2. Soft Virtual SL on Bar Close (ONLY inside isNewBar!)
+   if(InpSLOnBarClose && isNewBar && g_virtSL > 0.0)
+   {{
+      if(EAQ_CheckBarCloseVirtSL(trade, _Symbol, {tf_enum}, InpMagicNumber, g_virtSL, InpSessionStartMin, InpSessionEndMin))
+      {{
+         g_virtSL = 0.0;
+         return;
+      }}
+   }}
+
+   // 3. Optional Break-Even (moves virtual SL & broker SL when profit >= BETriggerR)
+   if(InpBETriggerR > 0.0 && g_virtSL > 0.0)
+   {{
+      double riskDist = MathAbs(openPrice - g_virtSL);
+      double offset   = InpBEOffsetPips * InpPipSize;
+      double bid      = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      double ask      = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      if(posType == POSITION_TYPE_BUY && bid >= openPrice + riskDist * InpBETriggerR)
+      {{
+         double beSL = NormalizeDouble(openPrice + offset, _Digits);
+         if(g_virtSL < beSL) g_virtSL = beSL;
+         if(curSL < beSL) trade.PositionModify(ticket, beSL, curTP);
+      }}
+      else if(posType == POSITION_TYPE_SELL && ask <= openPrice - riskDist * InpBETriggerR)
+      {{
+         double beSL = NormalizeDouble(openPrice - offset, _Digits);
+         if(g_virtSL > beSL) g_virtSL = beSL;
+         if(curSL == 0.0 || curSL > beSL) trade.PositionModify(ticket, beSL, curTP);
+      }}
+   }}
+}}"""
+
+
+def _render_common_risk_inputs(params: Dict[str, Any], magic_default: int = 202601) -> str:
+    fixed_lot     = float(_pget(params, ("InpFixedLot", "FIXED_LOT", "fixed_lot", "Lots"), 0.01))
+    min_sl_usd    = float(_pget(params, ("InpMinSLUSD", "MIN_SL_USD", "min_sl_usd"), 1.0))
+    max_sl_usd    = float(_pget(params, ("InpMaxSLUSD", "MAX_SL_USD", "HARD_SL_CAP", "hard_sl_cap_usd", "max_sl_usd"), 20.0))
+    max_daily     = float(_pget(params, ("InpMaxDailyLoss", "MAX_DAILY_LOSS", "DAILY_LOSS_LIM", "daily_loss_limit"), 100.0))
+    be_trig       = float(_pget(params, ("InpBETriggerR", "BE_TRIGGER_R", "be_trigger_r"), 0.0))
+    be_off        = float(_pget(params, ("InpBEOffsetPips", "BE_OFFSET_PIPS", "be_offset_pips"), 0.0))
+    sess_start    = int(_pget(params, ("InpSessionStartMin", "SESS_START_MIN", "session_start_min"), 65))
+    sess_end      = int(_pget(params, ("InpSessionEndMin", "SESS_END_MIN", "session_end_min"), 1435))
+    fri_close     = int(_pget(params, ("InpFriCloseMin", "FRI_CLOSE_MIN", "fri_close_min"), 1320))
+    sl_bar_close  = bool(_pget(params, ("InpSLOnBarClose", "SL_ON_BAR_CLOSE", "sl_on_bar_close"), True))
+    pip_size      = float(_pget(params, ("InpPipSize", "PIP_SIZE"), 0.1))
+    magic         = int(_pget(params, ("InpMagicNumber", "MAGIC"), magic_default))
+    slippage      = int(_pget(params, ("InpSlippagePoints", "SLIPPAGE"), 30))
+
+    return f"""//--- Break-Even & Risk Management (1:1 Colab Parity)
+input double        InpBETriggerR      = {be_trig:.2f};    // BE Trigger (R, 0=Off)
+input double        InpBEOffsetPips    = {be_off:.2f};    // BE Offset (pips)
+input double        InpFixedLot        = {fixed_lot:.2f};    // Fixed Lot Size
+input double        InpMinSLUSD        = {min_sl_usd:.2f};    // Min Virtual SL Distance ($)
+input double        InpMaxSLUSD        = {max_sl_usd:.2f};   // Broker Hard SL Cap ($)
+input double        InpMaxDailyLoss    = {max_daily:.2f};  // Daily Loss Pause Limit ($)
+input int           InpSessionStartMin = {sess_start};     // Session Start (min: 65 = 01:05)
+input int           InpSessionEndMin   = {sess_end};   // Session End (min: 1435 = 23:55)
+input int           InpFriCloseMin     = {fri_close};   // Friday Close (min: 1320 = 22:00)
+input bool          InpSLOnBarClose    = {_mql_bool(sl_bar_close)};   // Soft Virtual SL on Bar Close
+input double        InpPipSize         = {pip_size:.4g};    // Pip Size (XAUUSD = 0.1)
+input long          InpMagicNumber     = {magic}; // Magic Number
+input int           InpSlippagePoints  = {slippage};     // Max Deviation (points)
+
+//--- 1:1 Diagnostic Logger (Optional)
+input string        InpDebugBarTime    = "";     // Debug Bar Time (e.g. "2026.11.02 01:15")
+input int           InpDebugPadBars    = 1;      // Debug +/- Pad Bars"""
+
+
+# ==============================================================================
+# 4. PRESET GENERATORS
+# ==============================================================================
+def _gen_bbwidth_adx(ea_name: str, variant: str, symbol: str, tf_str: str, params: Dict[str, Any]) -> str:
+    tf_enum = _mql_tf(tf_str)
+    bb_buy  = str(_pget(params, ("InpBBBuyCond", "BB_BUY_COND", "bb_buy_cond"), "CROSS_UP"))
+    bb_sell = str(_pget(params, ("InpBBSellCond", "BB_SELL_COND", "bb_sell_cond"), "CROSS_DOWN"))
+    adx_c   = str(_pget(params, ("InpADXCond", "ADX_COND", "adx_cond"), "ABOVE"))
+
+    bb_p    = int(_pget(params, ("InpBBPeriod", "BB_PERIOD", "bb_period"), 20))
+    bb_std  = float(_pget(params, ("InpBBStd", "BB_STD", "bb_std"), 2.0))
+    bbw_ma  = int(_pget(params, ("InpBBWMaPeriod", "BBW_MA_PERIOD", "bbw_ma_period"), 50))
+    sq_mult = float(_pget(params, ("InpBBWSqueezeMult", "BBW_SQUEEZE_MULT", "sq_mult"), 2.0))
+    sq_lb   = int(_pget(params, ("InpBBWSqueezeLB", "BBW_SQUEEZE_LB", "sq_lb"), 15))
+    adx_p   = int(_pget(params, ("InpADXPeriod", "ADX_PERIOD", "adx_period"), 14))
+    adx_min = float(_pget(params, ("InpADXMin", "ADX_MIN", "adx_min"), 20.0))
+    atr_p   = int(_pget(params, ("InpATRPeriod", "ATR_PERIOD", "atr_period"), 14))
+    sl_mult = float(_pget(params, ("InpSLATRMult", "SL_ATR_MULT", "sl_atr_mult"), 1.5))
+    tp_rr   = float(_pget(params, ("InpTPRR", "TP_RR", "tp_rr"), 3.0))
+    warmup  = int(_pget(params, ("InpWarmupBars", "WARMUP_BARS"), 100))
+
+    risk_inputs = _render_common_risk_inputs(params, magic_default=202636)
+    manage_fn = _render_common_manage_block(tf_enum)
+
+    return f"""//+------------------------------------------------------------------+
+//|  {ea_name}_{variant}.mq5
+//|  Auto-Generated by ea_core.mq5_gen (1:1 Colab Parity & Validator)|
+//|  Symbol: {symbol} | TF: {tf_str} | Preset: bbwidth_adx
+//+------------------------------------------------------------------+
+#property copyright "nguyentrict2021 / ea-quant-core"
+#property version   "1.00"
+#property strict
+
+#define EAQ_STRICT_WILDER_ADX
+#include <EAQuant\\RiskGuard.mqh>
+#include <EAQuant\\Indicators.mqh>
+
+//--- Modular Signal Conditions (MUST be input string + EAQ_ParseCond)
+input string        InpBBBuyCond       = {_mql_str(bb_buy)};   // BB Buy Condition
+input string        InpBBSellCond      = {_mql_str(bb_sell)}; // BB Sell Condition
+input string        InpADXCond         = {_mql_str(adx_c)};      // ADX Condition
+
+//--- Strategy Parameters ({variant})
+input int           InpBBPeriod        = {bb_p};      // BB Period
+input double        InpBBStd           = {bb_std:.4g};    // BB Deviation (Std)
+input int           InpBBWMaPeriod     = {bbw_ma};      // BB Width MA Period
+input double        InpBBWSqueezeMult  = {sq_mult:.4g};    // BBW Squeeze Multiplier
+input int           InpBBWSqueezeLB    = {sq_lb};      // BBW Squeeze Lookback (bars)
+input int           InpADXPeriod       = {adx_p};      // ADX Period (Wilder)
+input double        InpADXMin          = {adx_min:.4g};   // ADX Minimum Level
+input int           InpATRPeriod       = {atr_p};      // ATR Period
+input double        InpSLATRMult       = {sl_mult:.4g};    // SL ATR Multiplier
+input double        InpTPRR            = {tp_rr:.4g};    // TP Risk:Reward Ratio
+input int           InpWarmupBars      = {warmup};     // Warmup Bars
+
+{risk_inputs}
+
+CEAQTrade trade;
+int       hBB  = INVALID_HANDLE;
+int       hADX = INVALID_HANDLE;
+int       hATR = INVALID_HANDLE;
+int       g_bbBuyMode  = EAQ_COND_OFF;
+int       g_bbSellMode = EAQ_COND_OFF;
+int       g_adxMode    = EAQ_COND_OFF;
+datetime  g_lastBarTime = 0;
+double    g_virtSL      = 0.0;
+
+//+------------------------------------------------------------------+
+int OnInit()
+{{
+   g_bbBuyMode  = EAQ_ParseCond(InpBBBuyCond,  true);
+   g_bbSellMode = EAQ_ParseCond(InpBBSellCond, true);
+   g_adxMode    = EAQ_ParseCond(InpADXCond,    true);
+   if(g_bbBuyMode < 0 || g_bbSellMode < 0 || g_adxMode < 0)
+      return INIT_PARAMETERS_INCORRECT;
+
+   trade.SetExpertMagicNumber(InpMagicNumber);
+   trade.SetDeviationInPoints(InpSlippagePoints);
+   trade.ConfigureGuard(InpMaxSLUSD, InpSLOnBarClose, {tf_enum}, InpSessionStartMin, InpSessionEndMin, InpFriCloseMin, 10, true);
+
+   hBB  = iBands(_Symbol, {tf_enum}, InpBBPeriod, 0, InpBBStd, PRICE_CLOSE);
+   hADX = iADXWilder(_Symbol, {tf_enum}, InpADXPeriod);
+   hATR = iATR(_Symbol, {tf_enum}, InpATRPeriod);
+
+   if(hBB == INVALID_HANDLE || hADX == INVALID_HANDLE || hATR == INVALID_HANDLE)
+   {{
+      Print("[ERROR] Failed to create indicator handles.");
+      return INIT_FAILED;
+   }}
+   return INIT_SUCCEEDED;
+}}
+
+void OnDeinit(const int reason)
+{{
+   if(hBB  != INVALID_HANDLE) IndicatorRelease(hBB);
+   if(hADX != INVALID_HANDLE) IndicatorRelease(hADX);
+   if(hATR != INVALID_HANDLE) IndicatorRelease(hATR);
+}}
+
+{manage_fn}
+
+//+------------------------------------------------------------------+
+void OnTick()
+{{
+   datetime barTime = iTime(_Symbol, {tf_enum}, 0);
+   bool isNewBar = (barTime != g_lastBarTime);
+   if(isNewBar) g_lastBarTime = barTime;
+
+   ManageOpenPosition(isNewBar);
+   if(!isNewBar) return;
+   if(iBars(_Symbol, {tf_enum}) < InpWarmupBars + InpBBWMaPeriod + InpBBWSqueezeLB + 5) return;
+
+   ulong tk = 0; ENUM_POSITION_TYPE pt; double op = 0, sl = 0, tp = 0;
+   if(EAQ_HasOpenPosition(_Symbol, InpMagicNumber, tk, pt, op, sl, tp)) return;
+
+   if(!EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin)) return;
+   if(EAQ_IsFridayCutoff(InpFriCloseMin)) return;
+   if(InpMaxDailyLoss > 0.0 && EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber) <= -InpMaxDailyLoss) return;
+
+   double bbMid1 = 0, bbUp1 = 0, bbLo1 = 0, bbMid2 = 0, bbUp2 = 0, bbLo2 = 0, bbw1 = 0, bbw2 = 0;
+   bool bbwExpanding = false, recentSqueeze = false;
+   if(!EAQ_CalcBBWSqueeze(hBB, InpBBWMaPeriod, InpBBWSqueezeMult, InpBBWSqueezeLB,
+                          bbMid1, bbUp1, bbLo1, bbMid2, bbUp2, bbLo2, bbw1, bbw2,
+                          bbwExpanding, recentSqueeze))
+      return;
+
+   double adxBuf[], atrBuf[];
+   ArraySetAsSeries(adxBuf, true);
+   ArraySetAsSeries(atrBuf, true);
+   if(CopyBuffer(hADX, 0, 1, 3, adxBuf) < 3) return;
+   if(CopyBuffer(hATR, 0, 1, 2, atrBuf) < 2) return;
+
+   bool adxLevelOK = EAQ_EvalCond(adxBuf[0], InpADXMin, adxBuf[1], InpADXMin, g_adxMode);
+   bool adxRising  = (adxBuf[0] > adxBuf[1]);
+
+   double o1 = iOpen(_Symbol, {tf_enum}, 1);
+   double c1 = iClose(_Symbol, {tf_enum}, 1);
+   double c2 = iClose(_Symbol, {tf_enum}, 2);
+   double l1 = iLow(_Symbol, {tf_enum}, 1),  l2 = iLow(_Symbol, {tf_enum}, 2);
+   double h1 = iHigh(_Symbol, {tf_enum}, 1), h2 = iHigh(_Symbol, {tf_enum}, 2);
+
+   bool bbBuyOK  = EAQ_EvalCond(c1, bbUp1, c2, bbUp2, g_bbBuyMode,  l1, l2, h1, h2);
+   bool bbSellOK = EAQ_EvalCond(c1, bbLo1, c2, bbLo2, g_bbSellMode, l1, l2, h1, h2);
+
+   bool buySig  = recentSqueeze && bbwExpanding && adxLevelOK && adxRising && bbBuyOK  && (c1 > o1);
+   bool sellSig = recentSqueeze && bbwExpanding && adxLevelOK && adxRising && bbSellOK && (c1 < o1);
+
+   if(EAQ_ShouldDebugBar(iTime(_Symbol, {tf_enum}, 1), InpDebugBarTime, InpDebugPadBars, {tf_enum}))
+   {{
+      PrintFormat("[EAQ_DBG] bar1=%s | c1=%.2f o1=%.2f | bbUp1=%.2f bbLo1=%.2f | bbw1=%.6f exp=%d sq=%d | adx1=%.2f adx2=%.2f ok=%d | buy=%d sell=%d",
+                  TimeToString(iTime(_Symbol, {tf_enum}, 1), TIME_DATE|TIME_MINUTES),
+                  c1, o1, bbUp1, bbLo1, bbw1, (int)bbwExpanding, (int)recentSqueeze,
+                  adxBuf[0], adxBuf[1], (int)(adxLevelOK && adxRising), (int)buySig, (int)sellSig);
+   }}
+
+   if(!buySig && !sellSig) return;
+
+   double slDist = atrBuf[0] * InpSLATRMult;
+   double minPriceDist = EAQ_UsdToPriceDist(_Symbol, InpFixedLot, InpMinSLUSD);
+   double maxPriceDist = EAQ_UsdToPriceDist(_Symbol, InpFixedLot, InpMaxSLUSD);
+   if(minPriceDist > 0.0 && slDist < minPriceDist) slDist = minPriceDist;
+   if(maxPriceDist > 0.0 && slDist > maxPriceDist) slDist = maxPriceDist;
+
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+
+   if(buySig)
+   {{
+      double entry  = ask;
+      double virtSL = NormalizeDouble(entry - slDist, _Digits);
+      double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, true, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
+      double tpPrc  = NormalizeDouble(entry + slDist * InpTPRR, _Digits);
+      if(trade.Buy(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
+         g_virtSL = virtSL;
+   }}
+   else if(sellSig)
+   {{
+      double entry  = bid;
+      double virtSL = NormalizeDouble(entry + slDist, _Digits);
+      double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, false, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
+      double tpPrc  = NormalizeDouble(entry - slDist * InpTPRR, _Digits);
+      if(trade.Sell(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
+         g_virtSL = virtSL;
+   }}
+}}
+"""
+
+
+def _gen_vwap_ema_retest(ea_name: str, variant: str, symbol: str, tf_str: str, params: Dict[str, Any]) -> str:
+    tf_enum   = _mql_tf(tf_str)
+    ema_p     = int(_pget(params, ("InpEMAPeriod", "EMA_PERIOD", "ema_period"), 50))
+    atr_p     = int(_pget(params, ("InpATRPeriod", "ATR_PERIOD", "atr_period"), 14))
+    vol_p     = int(_pget(params, ("InpVolSMAPeriod", "VOL_SMA_PERIOD"), 20))
+    vol_mult  = float(_pget(params, ("InpVolMult", "VOL_MULT", "vol_mult"), 1.0))
+    swing_lb  = int(_pget(params, ("InpSwingLB", "SWING_LB", "swing_lb"), 10))
+    sl_buf    = float(_pget(params, ("InpSLATRBuf", "SL_ATR_BUF", "sl_atr_buf"), 0.25))
+    tp_rr     = float(_pget(params, ("InpTPRR", "TP_RR", "tp_rr"), 2.0))
+    trend_b   = str(_pget(params, ("InpTrendBuyCond", "TREND_BUY_COND"), "ABOVE"))
+    trend_s   = str(_pget(params, ("InpTrendSellCond", "TREND_SELL_COND"), "BELOW"))
+    vwap_b    = str(_pget(params, ("InpVWAPBuyCond", "VWAP_BUY_COND"), "TOUCH_UP"))
+    vwap_s    = str(_pget(params, ("InpVWAPSellCond", "VWAP_SELL_COND"), "TOUCH_DOWN"))
+    ema_b     = str(_pget(params, ("InpEMABuyCond", "EMA_BUY_COND"), "ABOVE"))
+    ema_s     = str(_pget(params, ("InpEMASellCond", "EMA_SELL_COND"), "BELOW"))
+
+    risk_inputs = _render_common_risk_inputs(params, magic_default=202650)
+    manage_fn   = _render_common_manage_block(tf_enum)
+
+    return f"""//+------------------------------------------------------------------+
+//|  {ea_name}_{variant}.mq5
+//|  Auto-Generated by ea_core.mq5_gen (1:1 Colab Parity & Validator)|
+//|  Symbol: {symbol} | TF: {tf_str} | Preset: vwap_ema_retest
+//+------------------------------------------------------------------+
+#property copyright "nguyentrict2021 / ea-quant-core"
+#property version   "1.00"
+#property strict
+
+#define EAQ_STRICT_WILDER_ADX
+#include <EAQuant\\RiskGuard.mqh>
+#include <EAQuant\\Indicators.mqh>
+
+//--- Modular Signal Conditions (input string + EAQ_ParseCond)
+input string        InpTrendBuyCond    = {_mql_str(trend_b)};    // VWAP vs EMA Buy Cond
+input string        InpTrendSellCond   = {_mql_str(trend_s)};    // VWAP vs EMA Sell Cond
+input string        InpVWAPBuyCond     = {_mql_str(vwap_b)}; // Close vs VWAP Buy Cond
+input string        InpVWAPSellCond    = {_mql_str(vwap_s)}; // Close vs VWAP Sell Cond
+input string        InpEMABuyCond      = {_mql_str(ema_b)};    // Close vs EMA Buy Cond
+input string        InpEMASellCond     = {_mql_str(ema_s)};    // Close vs EMA Sell Cond
+
+//--- Strategy Parameters ({variant})
+input int           InpEMAPeriod       = {ema_p};      // EMA Period
+input int           InpATRPeriod       = {atr_p};      // ATR Period
+input int           InpVolSMAPeriod    = {vol_p};      // Volume SMA Period
+input double        InpVolMult         = {vol_mult:.4g};    // Volume Multiplier
+input int           InpSwingLB         = {swing_lb};      // Swing Lookback (bars)
+input double        InpSLATRBuf        = {sl_buf:.4g};   // SL ATR Buffer
+input double        InpTPRR            = {tp_rr:.4g};    // TP Risk:Reward Ratio
+
+{risk_inputs}
+
+CEAQTrade trade;
+int       hEMA = INVALID_HANDLE;
+int       hATR = INVALID_HANDLE;
+int       g_trBuy = 0, g_trSell = 0, g_vwBuy = 0, g_vwSell = 0, g_emBuy = 0, g_emSell = 0;
+datetime  g_lastBarTime = 0;
+double    g_virtSL      = 0.0;
+
+//+------------------------------------------------------------------+
+int OnInit()
+{{
+   g_trBuy  = EAQ_ParseCond(InpTrendBuyCond,  true);
+   g_trSell = EAQ_ParseCond(InpTrendSellCond, true);
+   g_vwBuy  = EAQ_ParseCond(InpVWAPBuyCond,   true);
+   g_vwSell = EAQ_ParseCond(InpVWAPSellCond,  true);
+   g_emBuy  = EAQ_ParseCond(InpEMABuyCond,    true);
+   g_emSell = EAQ_ParseCond(InpEMASellCond,   true);
+   if(g_trBuy < 0 || g_trSell < 0 || g_vwBuy < 0 || g_vwSell < 0 || g_emBuy < 0 || g_emSell < 0)
+      return INIT_PARAMETERS_INCORRECT;
+
+   trade.SetExpertMagicNumber(InpMagicNumber);
+   trade.SetDeviationInPoints(InpSlippagePoints);
+   trade.ConfigureGuard(InpMaxSLUSD, InpSLOnBarClose, {tf_enum}, InpSessionStartMin, InpSessionEndMin, InpFriCloseMin, 10, true);
+
+   hEMA = iMA(_Symbol, {tf_enum}, InpEMAPeriod, 0, MODE_EMA, PRICE_CLOSE);
+   hATR = iATR(_Symbol, {tf_enum}, InpATRPeriod);
+   if(hEMA == INVALID_HANDLE || hATR == INVALID_HANDLE) return INIT_FAILED;
+   return INIT_SUCCEEDED;
+}}
+
+void OnDeinit(const int reason)
+{{
+   if(hEMA != INVALID_HANDLE) IndicatorRelease(hEMA);
+   if(hATR != INVALID_HANDLE) IndicatorRelease(hATR);
+}}
+
+{manage_fn}
+
+//+------------------------------------------------------------------+
+void OnTick()
+{{
+   datetime barTime = iTime(_Symbol, {tf_enum}, 0);
+   bool isNewBar = (barTime != g_lastBarTime);
+   if(isNewBar) g_lastBarTime = barTime;
+
+   ManageOpenPosition(isNewBar);
+   if(!isNewBar) return;
+   if(iBars(_Symbol, {tf_enum}) < MathMax(InpEMAPeriod, InpSwingLB) + 25) return;
+
+   ulong tk = 0; ENUM_POSITION_TYPE pt; double op = 0, sl = 0, tp = 0;
+   if(EAQ_HasOpenPosition(_Symbol, InpMagicNumber, tk, pt, op, sl, tp)) return;
+
+   if(!EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin)) return;
+   if(EAQ_IsFridayCutoff(InpFriCloseMin)) return;
+   if(InpMaxDailyLoss > 0.0 && EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber) <= -InpMaxDailyLoss) return;
+
+   double emaBuf[], atrBuf[];
+   ArraySetAsSeries(emaBuf, true);
+   ArraySetAsSeries(atrBuf, true);
+   if(CopyBuffer(hEMA, 0, 1, 3, emaBuf) < 3) return;
+   if(CopyBuffer(hATR, 0, 1, 2, atrBuf) < 2) return;
+
+   double vwap1 = EAQ_CalcDailyVWAP(_Symbol, {tf_enum}, 1);
+   double vwap2 = EAQ_CalcDailyVWAP(_Symbol, {tf_enum}, 2);
+   double vol1  = (double)iVolume(_Symbol, {tf_enum}, 1);
+   double volMa = EAQ_CalcVolSMA(_Symbol, {tf_enum}, InpVolSMAPeriod, 1);
+   bool   volOK = (volMa > 0.0 && vol1 > volMa * InpVolMult);
+
+   double c1 = iClose(_Symbol, {tf_enum}, 1), c2 = iClose(_Symbol, {tf_enum}, 2);
+   double l1 = iLow(_Symbol, {tf_enum}, 1),   l2 = iLow(_Symbol, {tf_enum}, 2);
+   double h1 = iHigh(_Symbol, {tf_enum}, 1),  h2 = iHigh(_Symbol, {tf_enum}, 2);
+
+   bool buySig  = volOK
+               && EAQ_EvalCond(vwap1, emaBuf[0], vwap2, emaBuf[1], g_trBuy)
+               && EAQ_EvalCond(c1, vwap1, c2, vwap2, g_vwBuy, l1, l2, h1, h2)
+               && EAQ_EvalCond(c1, emaBuf[0], c2, emaBuf[1], g_emBuy, l1, l2, h1, h2);
+   bool sellSig = volOK
+               && EAQ_EvalCond(vwap1, emaBuf[0], vwap2, emaBuf[1], g_trSell)
+               && EAQ_EvalCond(c1, vwap1, c2, vwap2, g_vwSell, l1, l2, h1, h2)
+               && EAQ_EvalCond(c1, emaBuf[0], c2, emaBuf[1], g_emSell, l1, l2, h1, h2);
+
+   if(EAQ_ShouldDebugBar(iTime(_Symbol, {tf_enum}, 1), InpDebugBarTime, InpDebugPadBars, {tf_enum}))
+   {{
+      PrintFormat("[EAQ_DBG] bar1=%s | c1=%.2f vwap1=%.2f ema1=%.2f | vol1=%.0f volMa=%.1f ok=%d | buy=%d sell=%d",
+                  TimeToString(iTime(_Symbol, {tf_enum}, 1), TIME_DATE|TIME_MINUTES),
+                  c1, vwap1, emaBuf[0], vol1, volMa, (int)volOK, (int)buySig, (int)sellSig);
+   }}
+
+   if(!buySig && !sellSig) return;
+
+   double atr1 = atrBuf[0];
+   double ext  = EAQ_CalcSwingExtreme(_Symbol, {tf_enum}, buySig, InpSwingLB, 1);
+   double slDist = buySig ? (c1 - (ext - InpSLATRBuf * atr1)) : ((ext + InpSLATRBuf * atr1) - c1);
+   if(slDist < 0.5 * atr1) slDist = 0.5 * atr1;
+   if(slDist > 4.0 * atr1) slDist = 4.0 * atr1;
+
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+
+   if(buySig)
+   {{
+      double entry  = ask;
+      double virtSL = NormalizeDouble(entry - slDist, _Digits);
+      double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, true, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
+      double tpPrc  = NormalizeDouble(entry + slDist * InpTPRR, _Digits);
+      if(trade.Buy(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
+         g_virtSL = virtSL;
+   }}
+   else if(sellSig)
+   {{
+      double entry  = bid;
+      double virtSL = NormalizeDouble(entry + slDist, _Digits);
+      double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, false, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
+      double tpPrc  = NormalizeDouble(entry - slDist * InpTPRR, _Digits);
+      if(trade.Sell(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
+         g_virtSL = virtSL;
+   }}
+}}
+"""
+
+
+def _gen_supertrend_vwap(ea_name: str, variant: str, symbol: str, tf_str: str, params: Dict[str, Any]) -> str:
+    tf_enum = _mql_tf(tf_str)
+    st_p    = int(_pget(params, ("InpSTPeriod", "ST_PERIOD", "st_period"), 10))
+    st_m    = float(_pget(params, ("InpSTMult", "ST_MULT", "st_mult"), 3.0))
+    ema_p   = int(_pget(params, ("InpEMAPeriod", "EMA_PERIOD", "ema_period"), 150))
+    tp_rr   = float(_pget(params, ("InpTPRR", "TP_RR", "tp_rr"), 4.0))
+    ex_pips = float(_pget(params, ("InpExtraPips", "EXTRA_PIPS"), 3.0))
+    st_b    = str(_pget(params, ("InpSTBuyCond", "ST_BUY_COND"), "ABOVE"))
+    st_s    = str(_pget(params, ("InpSTSellCond", "ST_SELL_COND"), "BELOW"))
+    vw_b    = str(_pget(params, ("InpVWAPBuyCond", "VWAP_BUY_COND"), "ABOVE"))
+    vw_s    = str(_pget(params, ("InpVWAPSellCond", "VWAP_SELL_COND"), "BELOW"))
+    em_b    = str(_pget(params, ("InpEMABuyCond", "EMA_BUY_COND"), "ABOVE"))
+    em_s    = str(_pget(params, ("InpEMASellCond", "EMA_SELL_COND"), "BELOW"))
+
+    risk_inputs = _render_common_risk_inputs(params, magic_default=202670)
+    manage_fn   = _render_common_manage_block(tf_enum)
+
+    return f"""//+------------------------------------------------------------------+
+//|  {ea_name}_{variant}.mq5
+//|  Auto-Generated by ea_core.mq5_gen (1:1 Colab Parity & Validator)|
+//|  Symbol: {symbol} | TF: {tf_str} | Preset: supertrend_vwap
+//+------------------------------------------------------------------+
+#property copyright "nguyentrict2021 / ea-quant-core"
+#property version   "1.00"
+#property strict
+
+#define EAQ_STRICT_WILDER_ADX
+#include <EAQuant\\RiskGuard.mqh>
+#include <EAQuant\\Indicators.mqh>
+
+input string        InpSTBuyCond       = {_mql_str(st_b)};
+input string        InpSTSellCond      = {_mql_str(st_s)};
+input string        InpVWAPBuyCond     = {_mql_str(vw_b)};
+input string        InpVWAPSellCond    = {_mql_str(vw_s)};
+input string        InpEMABuyCond      = {_mql_str(em_b)};
+input string        InpEMASellCond     = {_mql_str(em_s)};
+
+input int           InpSTPeriod        = {st_p};
+input double        InpSTMult          = {st_m:.4g};
+input int           InpEMAPeriod       = {ema_p};
+input double        InpTPRR            = {tp_rr:.4g};
+input double        InpExtraPips       = {ex_pips:.4g};
+
+{risk_inputs}
+
+CEAQTrade trade;
+int       hEMA = INVALID_HANDLE;
+int       g_stB = 0, g_stS = 0, g_vwB = 0, g_vwS = 0, g_emB = 0, g_emS = 0;
+datetime  g_lastBarTime = 0;
+double    g_virtSL      = 0.0;
+
+int OnInit()
+{{
+   g_stB = EAQ_ParseCond(InpSTBuyCond,    true);
+   g_stS = EAQ_ParseCond(InpSTSellCond,   true);
+   g_vwB = EAQ_ParseCond(InpVWAPBuyCond,  true);
+   g_vwS = EAQ_ParseCond(InpVWAPSellCond, true);
+   g_emB = EAQ_ParseCond(InpEMABuyCond,   true);
+   g_emS = EAQ_ParseCond(InpEMASellCond,  true);
+   if(g_stB < 0 || g_stS < 0 || g_vwB < 0 || g_vwS < 0 || g_emB < 0 || g_emS < 0)
+      return INIT_PARAMETERS_INCORRECT;
+
+   trade.SetExpertMagicNumber(InpMagicNumber);
+   trade.SetDeviationInPoints(InpSlippagePoints);
+   trade.ConfigureGuard(InpMaxSLUSD, InpSLOnBarClose, {tf_enum}, InpSessionStartMin, InpSessionEndMin, InpFriCloseMin, 10, true);
+
+   if(InpEMAPeriod > 0)
+      hEMA = iMA(_Symbol, {tf_enum}, InpEMAPeriod, 0, MODE_EMA, PRICE_CLOSE);
+   return INIT_SUCCEEDED;
+}}
+
+void OnDeinit(const int reason)
+{{
+   if(hEMA != INVALID_HANDLE) IndicatorRelease(hEMA);
+}}
+
+{manage_fn}
+
+void OnTick()
+{{
+   datetime barTime = iTime(_Symbol, {tf_enum}, 0);
+   bool isNewBar = (barTime != g_lastBarTime);
+   if(isNewBar) g_lastBarTime = barTime;
+
+   ManageOpenPosition(isNewBar);
+   if(!isNewBar) return;
+   if(iBars(_Symbol, {tf_enum}) < MathMax(InpEMAPeriod, InpSTPeriod) + 50) return;
+
+   ulong tk = 0; ENUM_POSITION_TYPE pt; double op = 0, sl = 0, tp = 0;
+   if(EAQ_HasOpenPosition(_Symbol, InpMagicNumber, tk, pt, op, sl, tp)) return;
+
+   if(!EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin)) return;
+   if(EAQ_IsFridayCutoff(InpFriCloseMin)) return;
+   if(InpMaxDailyLoss > 0.0 && EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber) <= -InpMaxDailyLoss) return;
+
+   double st1 = 0, st2 = 0; int dir1 = 0, dir2 = 0;
+   if(!EAQ_CalcSupertrend(_Symbol, {tf_enum}, InpSTPeriod, InpSTMult, false, 1, st1, dir1)) return;
+   if(!EAQ_CalcSupertrend(_Symbol, {tf_enum}, InpSTPeriod, InpSTMult, false, 2, st2, dir2)) return;
+
+   double vwap1 = EAQ_CalcDailyVWAP(_Symbol, {tf_enum}, 1);
+   double vwap2 = EAQ_CalcDailyVWAP(_Symbol, {tf_enum}, 2);
+   double ema1 = 0.0, ema2 = 0.0;
+   if(hEMA != INVALID_HANDLE)
+   {{
+      double eb[]; ArraySetAsSeries(eb, true);
+      if(CopyBuffer(hEMA, 0, 1, 2, eb) < 2) return;
+      ema1 = eb[0]; ema2 = eb[1];
+   }}
+
+   double c1 = iClose(_Symbol, {tf_enum}, 1), c2 = iClose(_Symbol, {tf_enum}, 2);
+   bool buySig  = (dir1 == 1)  && EAQ_EvalCond(c1, st1, c2, st2, g_stB) && EAQ_EvalCond(c1, vwap1, c2, vwap2, g_vwB) && EAQ_EvalCond(c1, ema1, c2, ema2, g_emB);
+   bool sellSig = (dir1 == -1) && EAQ_EvalCond(c1, st1, c2, st2, g_stS) && EAQ_EvalCond(c1, vwap1, c2, vwap2, g_vwS) && EAQ_EvalCond(c1, ema1, c2, ema2, g_emS);
+   if(!buySig && !sellSig) return;
+
+   double extra  = InpExtraPips * InpPipSize;
+   double ask    = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid    = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double entry  = buySig ? ask : bid;
+   double rawSL  = buySig ? (st1 - extra) : (st1 + extra);
+   double slDist = MathAbs(entry - rawSL);
+   double minD   = EAQ_UsdToPriceDist(_Symbol, InpFixedLot, InpMinSLUSD);
+   double maxD   = EAQ_UsdToPriceDist(_Symbol, InpFixedLot, InpMaxSLUSD);
+   if(minD > 0.0 && slDist < minD) slDist = minD;
+   if(maxD > 0.0 && slDist > maxD) slDist = maxD;
+
+   if(buySig)
+   {{
+      double virtSL = NormalizeDouble(entry - slDist, _Digits);
+      double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, true, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
+      double tpPrc  = NormalizeDouble(entry + slDist * InpTPRR, _Digits);
+      if(trade.Buy(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
+         g_virtSL = virtSL;
+   }}
+   else
+   {{
+      double virtSL = NormalizeDouble(entry + slDist, _Digits);
+      double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, false, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
+      double tpPrc  = NormalizeDouble(entry - slDist * InpTPRR, _Digits);
+      if(trade.Sell(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
+         g_virtSL = virtSL;
+   }}
+}}
+"""
+
+
+def _gen_hybrid(
+    ea_name: str,
+    variant: str,
+    symbol: str,
+    tf_str: str,
+    params: Dict[str, Any],
+    custom_signal_mql5: str = "",
+) -> str:
+    tf_enum = _mql_tf(tf_str)
+    reserved = {
+        "inpbetriggerr", "inpbeoffsetpips", "inpfixedlot", "inpminslusd",
+        "inpmaxslusd", "inpmaxdailyloss", "inpsessionstartmin", "inpsessionendmin",
+        "inpfriclosemin", "inpslonbarclose", "inppipsize", "inpmagicnumber",
+        "inpslippagepoints", "inpdebugbartime", "inpdebugpadbars", "inptprr",
+    }
+    extra_inputs: List[str] = []
+    cond_inits: List[str] = []
+    for k, v in params.items():
+        ident = _sanitize_ident(k)
+        if ident.lower() in reserved:
+            continue
+        if not ident.startswith("Inp"):
+            ident = "Inp" + ident
+        if "cond" in ident.lower() or isinstance(v, str):
+            extra_inputs.append(f"input string        {ident:<18} = {_mql_str(v)};")
+            if "cond" in ident.lower():
+                cond_inits.append(f"   if(EAQ_ParseCond({ident}, true) < 0) return INIT_PARAMETERS_INCORRECT;")
+        elif isinstance(v, bool):
+            extra_inputs.append(f"input bool          {ident:<18} = {_mql_bool(v)};")
+        elif isinstance(v, int):
+            extra_inputs.append(f"input int           {ident:<18} = {v};")
+        elif isinstance(v, float):
+            extra_inputs.append(f"input double        {ident:<18} = {v:.6g};")
+
+    tp_rr = float(_pget(params, ("InpTPRR", "TP_RR", "tp_rr"), 2.0))
+    risk_inputs = _render_common_risk_inputs(params, magic_default=202699)
+    manage_fn   = _render_common_manage_block(tf_enum)
+
+    signal_body = custom_signal_mql5.strip() or (
+        "   // TODO: Insert strategy-specific closed-bar (shift=1) signal logic here.\n"
+        "   // Always use shift >= 1 (closed bars), iADXWilder(), and EAQ_EvalCond().\n"
+        "   outSignal = 0; // +1 = BUY, -1 = SELL, 0 = NONE\n"
+        "   outSLDist = EAQ_CalcWilderATR(_Symbol, " + tf_enum + ", 14, 1) * 1.5;"
+    )
+
+    return f"""//+------------------------------------------------------------------+
+//|  {ea_name}_{variant}.mq5
+//|  Auto-Generated by ea_core.mq5_gen (Hybrid Validator-Compliant)  |
+//|  Symbol: {symbol} | TF: {tf_str} | Preset: hybrid
+//+------------------------------------------------------------------+
+#property copyright "nguyentrict2021 / ea-quant-core"
+#property version   "1.00"
+#property strict
+
+#define EAQ_STRICT_WILDER_ADX
+#include <EAQuant\\RiskGuard.mqh>
+#include <EAQuant\\Indicators.mqh>
+
+//--- Strategy Inputs (Synced from Colab .set / params)
+{chr(10).join(extra_inputs) if extra_inputs else "// (No extra strategy inputs)"}
+input double        InpTPRR            = {tp_rr:.4g};    // TP Risk:Reward Ratio
+
+{risk_inputs}
+
+CEAQTrade trade;
+datetime  g_lastBarTime = 0;
+double    g_virtSL      = 0.0;
+
+int OnInit()
+{{
+{chr(10).join(cond_inits) if cond_inits else "   // Condition string validation ready"}
+   trade.SetExpertMagicNumber(InpMagicNumber);
+   trade.SetDeviationInPoints(InpSlippagePoints);
+   trade.ConfigureGuard(InpMaxSLUSD, InpSLOnBarClose, {tf_enum}, InpSessionStartMin, InpSessionEndMin, InpFriCloseMin, 10, true);
+   return INIT_SUCCEEDED;
+}}
+
+void OnDeinit(const int reason) {{}}
+
+{manage_fn}
+
+//+------------------------------------------------------------------+
+//| Custom Closed-Bar Signal Hook (shift >= 1 ONLY!)                 |
+//+------------------------------------------------------------------+
+void EvaluateCustomSignal(int &outSignal, double &outSLDist)
+{{
+{signal_body}
+}}
+
+void OnTick()
+{{
+   datetime barTime = iTime(_Symbol, {tf_enum}, 0);
+   bool isNewBar = (barTime != g_lastBarTime);
+   if(isNewBar) g_lastBarTime = barTime;
+
+   ManageOpenPosition(isNewBar);
+   if(!isNewBar) return;
+
+   ulong tk = 0; ENUM_POSITION_TYPE pt; double op = 0, sl = 0, tp = 0;
+   if(EAQ_HasOpenPosition(_Symbol, InpMagicNumber, tk, pt, op, sl, tp)) return;
+
+   if(!EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin)) return;
+   if(EAQ_IsFridayCutoff(InpFriCloseMin)) return;
+   if(InpMaxDailyLoss > 0.0 && EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber) <= -InpMaxDailyLoss) return;
+
+   int sigDir = 0;
+   double slDist = 0.0;
+   EvaluateCustomSignal(sigDir, slDist);
+   if(sigDir == 0 || slDist <= 0.0) return;
+
+   double minD = EAQ_UsdToPriceDist(_Symbol, InpFixedLot, InpMinSLUSD);
+   double maxD = EAQ_UsdToPriceDist(_Symbol, InpFixedLot, InpMaxSLUSD);
+   if(minD > 0.0 && slDist < minD) slDist = minD;
+   if(maxD > 0.0 && slDist > maxD) slDist = maxD;
+
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+
+   if(sigDir > 0)
+   {{
+      double entry  = ask;
+      double virtSL = NormalizeDouble(entry - slDist, _Digits);
+      double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, true, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
+      double tpPrc  = NormalizeDouble(entry + slDist * InpTPRR, _Digits);
+      if(trade.Buy(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
+         g_virtSL = virtSL;
+   }}
+   else
+   {{
+      double entry  = bid;
+      double virtSL = NormalizeDouble(entry + slDist, _Digits);
+      double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, false, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
+      double tpPrc  = NormalizeDouble(entry - slDist * InpTPRR, _Digits);
+      if(trade.Sell(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
+         g_virtSL = virtSL;
+   }}
+}}
+"""
+
+
+# ==============================================================================
+# 5. PUBLIC API: generate_mq5() + MANDATORY VALIDATOR GATE
+# ==============================================================================
+def generate_mq5(
+    params: Optional[Dict[str, Any]] = None,
+    *,
+    ea_name: str = "EA_AutoGen",
+    variant: str = "Base",
+    symbol: str = "XAUUSD",
+    tf: str = "M5",
+    spec: Optional[Dict[str, Any]] = None,
+    output_path: Optional[str] = None,
+    strict_audit: bool = True,
+    show_audit_html: bool = False,
+) -> Dict[str, Any]:
+    """
+    Generate a 100% Validator-compliant `.mq5` file from Colab `params` / `spec`,
+    automatically verifying it via `ea_core.validator.audit_mq5_source(..., strict=strict_audit)`.
+
+    Returns dict:
+        {"filename", "code", "preset", "audit", "output_path"}
+    """
+    from . import validator as _val
+
+    p = dict(params or {})
+    if spec and isinstance(spec.get("default_params"), dict):
+        merged = dict(spec["default_params"])
+        merged.update(p)
+        p = merged
+
+    ea_clean  = _sanitize_ident(ea_name, "EA_AutoGen")
+    var_clean = _sanitize_ident(variant, "Base")
+    preset    = detect_preset(p, spec=spec)
+
+    if preset == "bbwidth_adx":
+        code = _gen_bbwidth_adx(ea_clean, var_clean, symbol, tf, p)
+    elif preset == "vwap_ema_retest":
+        code = _gen_vwap_ema_retest(ea_clean, var_clean, symbol, tf, p)
+    elif preset == "supertrend_vwap":
+        code = _gen_supertrend_vwap(ea_clean, var_clean, symbol, tf, p)
+    else:
+        custom_mql = str((spec or {}).get("custom_signal_mql5", ""))
+        code = _gen_hybrid(ea_clean, var_clean, symbol, tf, p, custom_signal_mql5=custom_mql)
+
+    sl_bar_close = bool(_pget(p, ("InpSLOnBarClose", "SL_ON_BAR_CLOSE", "sl_on_bar_close"), True))
+    max_sl_usd   = float(_pget(p, ("InpMaxSLUSD", "MAX_SL_USD", "HARD_SL_CAP", "hard_sl_cap_usd"), 20.0))
+    expect_adx   = (preset == "bbwidth_adx") or ("iADXWilder" in code)
+
+    audit_res = _val.audit_mq5_source(
+        code,
+        sl_on_bar_close=sl_bar_close,
+        hard_sl_cap_usd=max_sl_usd,
+        expect_wilder_adx=expect_adx,
+        strict=strict_audit,
+        show_html=show_audit_html,
+    )
+
+    filename = f"{ea_clean}_{var_clean}.mq5"
+    saved_path = None
+    if output_path:
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        with open(output_path, "w", encoding="utf-8") as f:
+            f.write(code)
+        saved_path = output_path
+
+    return {
+        "filename": filename,
+        "code": code,
+        "preset": preset,
+        "audit": audit_res,
+        "output_path": saved_path,
+    }
+
+
+def generate_set_text(params: Dict[str, Any]) -> str:
+    """Format a params dict into a clean MT5 .set string (strings without enum traps)."""
+    lines = ["; Auto-generated by ea_core.mq5_gen (1:1 Colab Parity)"]
+    for k, v in params.items():
+        if isinstance(v, bool):
+            lines.append(f"{k}={'true' if v else 'false'}")
+        else:
+            lines.append(f"{k}={v}")
+    return "\n".join(lines) + "\n"
