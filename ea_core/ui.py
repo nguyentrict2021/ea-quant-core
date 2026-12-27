@@ -746,6 +746,40 @@ def append_stage_changelog(
     with open(html_path, "w", encoding="utf-8") as f:
         f.write(doc)
 
+    reg_logged = False
+    reg_db_path = ""
+    if int(stage_num) >= 2:
+        try:
+            from . import colab_io as _cio
+            _m = summary_metrics or {}
+            _reg_metrics = {
+                "Net_Profit": float(_m.get("Net_Profit", _m.get("Net_USD", _m.get("Net", 0.0))) or 0.0),
+                "Max_DD": float(_m.get("Max_DD", _m.get("DD", 0.0)) or 0.0),
+                "RF": float(_m.get("RF", 0.0) or 0.0),
+                "PF": float(_m.get("PF", 0.0) or 0.0),
+                "Winrate": float(_m.get("Winrate", _m.get("WR_%", _m.get("WR", 0.0))) or 0.0),
+                "Trades": int(round(float(_m.get("Trades", 0) or 0))),
+                "Largest_Loss": float(_m.get("Largest_Loss", _m.get("Max_Loss_$", 0.0)) or 0.0),
+            }
+            _sym = str((inputs_dict or {}).get("SYMBOL") or (inputs_dict or {}).get("symbol") or "XAUUSD")
+            _tf = str((inputs_dict or {}).get("TF") or (inputs_dict or {}).get("TARGET_TF") or (inputs_dict or {}).get("tf") or "M5")
+            reg_db_path = _cio.get_registry_db()
+            _cio.log_backtest_run(
+                ea_name=proj_name,
+                symbol=_sym,
+                timeframe=_tf,
+                mode=f"STAGE{int(stage_num)}",
+                metrics=_reg_metrics,
+                params_dict=dict(inputs_dict or {}),
+                status="LIVE" if int(stage_num) == 6 else "TEST",
+                tags=f"stage{int(stage_num)}_changelog",
+                report_dir=proj_dir,
+                db_path=reg_db_path,
+            )
+            reg_logged = True
+        except Exception:
+            reg_logged = False
+
     global _LAST_CHANGELOG_WRITE
     _r_html = str(result_table_html or "")
     _LAST_CHANGELOG_WRITE = {
@@ -757,6 +791,8 @@ def append_stage_changelog(
         "raw_table_count": _r_html.lower().count("<table"),
         "matched_tbl_ids": [tid for tid in _RENDERED_TABLES_IN_CELL if tid in _r_html],
         "inputs_dict": dict(inputs_dict or {}),
+        "registry_logged": reg_logged,
+        "registry_db": reg_db_path,
     }
 
     if show_saved_msg:

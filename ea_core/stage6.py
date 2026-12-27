@@ -28,7 +28,7 @@ except ImportError:
     def HTML(x): return x
     def display(x): print(x)
 
-from .colab_io import log_backtest_run, run_monthly_block_mc
+from .colab_io import get_registry_db, log_backtest_run, run_monthly_block_mc
 from .zscore_lab import calc_mt5_zscore as _core_calc_mt5_zscore
 
 plt.rcParams["font.family"] = "DejaVu Sans"
@@ -915,6 +915,7 @@ loadTV().then(()=>{{if(TRADES_META.length)openTradeReplay(0);}});
                     "Safe_Capital_001_Lot": float(mc_res.get("Safe_Capital_001_Lot", init_cap)),
                 },
                 params_dict=set_params, status="LIVE", tags="stage6_release", report_dir=report_dir_str,
+                db_path=get_registry_db(),
             )
             print("✅ Logged LIVE release to EA_Quant_Registry.db")
         except Exception as e:
@@ -1005,7 +1006,7 @@ def run_stage6_standard(
         ns.get("PROJECT_DIR")
         or (f"/content/drive/MyDrive/{drive_root_folder}/{proj_name}" if os.path.exists("/content/drive/MyDrive") else f"/content/{drive_root_folder}/{proj_name}")
     )
-    ea_name = str(ns.get("EA_NAME") or proj_name)
+    ea_name = str(ns.get("EA_NAME") or ns.get("PROJECT_NAME") or proj_name)
     symbol = str(ns.get("SYMBOL", "XAUUSD"))
     tf_name = str(ns.get("TARGET_TF", "M5"))
     stage_title = f"Stage 6 [{ea_name}]: Release Report (HTML/PDF/.set + Live Charts + Registry)"

@@ -264,6 +264,12 @@ _VALIDATOR_FIX_DOCS: Dict[str, str] = {
         "// Quét tĩnh file .mq5 trước khi chạy MT5 Strategy Tester:\n"
         "mq5_res = val.audit_mq5_source('/path/to/MyEA.mq5', sl_on_bar_close=True, hard_sl_cap_usd=20.0, strict=True)"
     ),
+    "REGISTRY_DB_GUARD": (
+        "# Từ Stage 2 trở đi, mỗi lần chạy PHẢI có bản ghi của EA hiện tại trong EA_Quant_Registry.db:\n"
+        "# Cách 1 (Tự động): gọi eui.append_stage_changelog(..., stage_num=2, summary_metrics={...}) -> tự ghi vào Registry DB!\n"
+        "# Cách 2 (Trực tiếp): gọi ea_core.colab_io.log_backtest_run(ea_name=PROJECT_NAME, symbol=SYMBOL, timeframe=TARGET_TF, ...)\n"
+        "# Lưu ý: đảm bảo EA_NAME / PROJECT_NAME nhất quán giữa Stage 1 và các Stage sau."
+    ),
 }
 
 _BASE_REF_KEY_NAMES = (
@@ -1139,6 +1145,26 @@ def enable_changelog_guard(
                         if strict:
                             raise RuntimeError(msg_dt)
                     break
+
+        # 4) Runtime Registry DB Guard (Stage >= 2): bắt buộc EA hiện tại đã có bản ghi trong EA_Quant_Registry.db
+        if stg_num is not None and stg_num >= 2 and "# skip registry_guard" not in code:
+            if not _check_registry_db(ip.user_ns):
+                reg_info = _registry_info(ip.user_ns)
+                doc_reg = _VALIDATOR_FIX_DOCS["REGISTRY_DB_GUARD"]
+                msg_reg = (
+                    f"⛔ [VALIDATOR REGISTRY GUARD — {stg_label}] Chưa có bản ghi nào của EA hiện tại trong EA_Quant_Registry.db! "
+                    f"({reg_info})\n\n📖 HƯỚNG DẪN SỬA NHANH:\n{doc_reg}"
+                )
+                display(HTML(
+                    f"<div style='margin:10px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+                    f"border-radius:6px;color:#ffa198;font-size:12.5px;font-family:Segoe UI,Arial,sans-serif;'>"
+                    f"<b style='color:#f85149;'>⛔ THIẾU GHI REGISTRY DB ({stg_label})</b><br>"
+                    f"{reg_info}"
+                    f"{_validator_doc_html(doc_reg)}"
+                    f"</div>"
+                ))
+                if strict:
+                    raise RuntimeError(msg_reg)
 
     _pre_check_cell._ea_guard_tag = _GUARD_TAG
     _post_check_cell._ea_guard_tag = _GUARD_TAG
