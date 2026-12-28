@@ -504,7 +504,6 @@ void OnTick()
 {{
    datetime barTime = iTime(_Symbol, {tf_enum}, 0);
    bool isNewBar = (barTime != g_lastBarTime);
-   if(isNewBar) g_lastBarTime = barTime;
 
    ManageOpenPosition(isNewBar);
    if(!isNewBar)
@@ -537,6 +536,7 @@ void OnTick()
    ArraySetAsSeries(atrBuf, true);
    if(CopyBuffer(hADX, 0, 1, 3, adxBuf) < 3) return;
    if(CopyBuffer(hATR, 0, 1, 2, atrBuf) < 2) return;
+   g_lastBarTime = barTime;
 
    bool adxLevelOK = EAQ_EvalCond(adxBuf[0], InpADXMin, adxBuf[1], InpADXMin, g_adxMode);
    bool adxRising  = (adxBuf[0] > adxBuf[1]);
@@ -764,7 +764,6 @@ void OnTick()
 {{
    datetime barTime = iTime(_Symbol, {tf_enum}, 0);
    bool isNewBar = (barTime != g_lastBarTime);
-   if(isNewBar) g_lastBarTime = barTime;
 
    ManageOpenPosition(isNewBar);
    if(!isNewBar)
@@ -790,6 +789,7 @@ void OnTick()
    ArraySetAsSeries(atrBuf, true);
    if(CopyBuffer(hEMA, 0, 1, 3, emaBuf) < 3) return;
    if(CopyBuffer(hATR, 0, 1, 2, atrBuf) < 2) return;
+   g_lastBarTime = barTime;
 
    double vwap1 = EAQ_CalcDailyVWAP(_Symbol, {tf_enum}, 1);
    double vwap2 = EAQ_CalcDailyVWAP(_Symbol, {tf_enum}, 2);
@@ -1016,7 +1016,6 @@ void OnTick()
 {{
    datetime barTime = iTime(_Symbol, {tf_enum}, 0);
    bool isNewBar = (barTime != g_lastBarTime);
-   if(isNewBar) g_lastBarTime = barTime;
 
    ManageOpenPosition(isNewBar);
    if(!isNewBar)
@@ -1050,6 +1049,7 @@ void OnTick()
       if(CopyBuffer(hEMA, 0, 1, 2, eb) < 2) return;
       ema1 = eb[0]; ema2 = eb[1];
    }}
+   g_lastBarTime = barTime;
 
    double c1 = iClose(_Symbol, {tf_enum}, 1), c2 = iClose(_Symbol, {tf_enum}, 2);
    bool stBuyOK  = (dir1 == 1)  && EAQ_EvalCond(c1, st1, c2, st2, g_stB);
