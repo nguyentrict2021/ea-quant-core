@@ -369,3 +369,319 @@ def simulate_bar_signals(
         t_tp[:trade_count], t_close_p[:trade_count], t_reason[:trade_count],
         t_profit[:trade_count], t_bal[:trade_count],
     )
+
+
+@njit(cache=False)
+def simulate_stop_reentry(
+    times_ms: np.ndarray,
+    bids: np.ndarray,
+    asks: np.ndarray,
+    bar_open_ms: np.ndarray,
+    bar_first_tick: np.ndarray,
+    bar_sig: np.ndarray,
+    bar_sl_orig: np.ndarray,
+    tp_rr: float,
+    sl_tight_usd: float,
+    reentry_dist: float,
+    reentry_delay_ms: int,
+    commission_usd: float,
+    fixed_lot: float = 0.01,
+    contract_size: float = 100.0,
+    initial_balance: float = 1000.0,
+    sess_start_min: int = 65,
+    sess_end_min: int = 1435,
+    fri_close_min: int = 1320,
+    daily_loss_limit: float = 100.0,
+    record_sl_trades: bool = False,
+    max_records: int = 50000,
+):
+    """
+    Realistic full-tick Pending Buy/Sell Stop Re-Entry engine (MT5 parity).
+
+    Enforces strict Session Lock (default 01:05–23:55 Mon–Fri) and Friday Close
+    on EVERY tick so neither market entries nor pending Stop triggers can ever
+    fire during rollover/weekend. Tracks per-tick Floating Equity Max_DD, real
+    Bid/Ask entry spread, real SL tick slippage, and optional SL trade audit log.
+    """
+    n_ticks = len(times_ms)
+    n_bars = len(bar_open_ms)
+
+    cap = max_records if record_sl_trades else 1
+    out_open_ms = np.zeros(cap, dtype=np.int64)
+    out_close_ms = np.zeros(cap, dtype=np.int64)
+    out_dir = np.zeros(cap, dtype=np.int8)
+    out_is_re = np.zeros(cap, dtype=np.int8)
+    out_entry = np.zeros(cap, dtype=np.float64)
+    out_sl = np.zeros(cap, dtype=np.float64)
+    out_exit = np.zeros(cap, dtype=np.float64)
+    out_spread = np.zeros(cap, dtype=np.float64)
+    out_slip = np.zeros(cap, dtype=np.float64)
+    out_pnl = np.zeros(cap, dtype=np.float64)
+    rec_n = 0
+
+    in_pos = False
+    pos_dir = 0
+    pos_is_re = 0
+    pos_open_ms = 0
+    pos_entry = 0.0
+    pos_sl = 0.0
+    pos_tp = 0.0
+    pos_sl_orig = 0.0
+    pos_spread = 0.0
+
+    has_pend = False
+    pend_dir = 0
+    pend_price = 0.0
+    pend_tp = 0.0
+    pend_sl_orig = 0.0
+    pend_ready_ms = 0
+
+    bal = initial_balance
+    peak = initial_balance
+    max_dd = 0.0
+    gross_profit = 0.0
+    gross_loss = 0.0
+    n_trades = 0
+    n_wins = 0
+    n_reentries = 0
+
+    sum_slip_sl = 0.0
+    cnt_sl = 0
+    sum_spread_entry = 0.0
+    cnt_entry = 0
+
+    cur_day = -1
+    daily_pnl = 0.0
+
+    for b in range(n_bars - 1):
+        t0 = bar_first_tick[b]
+        t1 = bar_first_tick[b + 1]
+        if t0 >= n_ticks:
+            break
+        if t1 > n_ticks:
+            t1 = n_ticks
+        if t1 <= t0:
+            continue
+
+        bsig = bar_sig[b]
+        t0_ms = times_ms[t0]
+        day_id = t0_ms // 86_400_000
+        t0_min = (t0_ms % 86_400_000) // 60_000
+        t0_dow = ((t0_ms // 86_400_000) + 3) % 7
+
+        if day_id != cur_day:
+            cur_day = day_id
+            daily_pnl = 0.0
+
+        t0_weekend = (t0_dow >= 5)
+        t0_fri_close = (t0_dow == 4) and (t0_min >= fri_close_min)
+        t0_in_sess = (
+            (not t0_weekend)
+            and (not t0_fri_close)
+            and (t0_min >= sess_start_min)
+            and (t0_min < sess_end_min)
+        )
+
+        # Hủy lệnh chờ nếu hết phiên / đổi tín hiệu / cuối tuần
+        if has_pend and (bsig != pend_dir or (not t0_in_sess)):
+            has_pend = False
+
+        # Đóng lệnh cuối tuần (Friday Close) ở Bid/Ask thực tế
+        if t0_fri_close:
+            if in_pos:
+                exit_p = bids[t0] if pos_dir == 1 else asks[t0]
+                pnl = (exit_p - pos_entry) * pos_dir * fixed_lot * contract_size - commission_usd
+                bal += pnl
+                daily_pnl += pnl
+                if pnl > 0.0:
+                    gross_profit += pnl
+                    n_wins += 1
+                else:
+                    gross_loss += -pnl
+                n_trades += 1
+                if bal > peak:
+                    peak = bal
+                if peak - bal > max_dd:
+                    max_dd = peak - bal
+                in_pos = False
+            has_pend = False
+            continue
+
+        # Mở lệnh mới từ tín hiệu nến (chỉ trong phiên Mon-Fri 01:05-23:55)
+        if (not in_pos) and (not has_pend) and bsig != 0 and t0_in_sess and (daily_pnl > -daily_loss_limit):
+            if bsig == 1:
+                pos_entry = asks[t0]
+                pos_sl = pos_entry - sl_tight_usd
+                pos_tp = pos_entry + bar_sl_orig[b] * tp_rr
+            else:
+                pos_entry = bids[t0]
+                pos_sl = pos_entry + sl_tight_usd
+                pos_tp = pos_entry - bar_sl_orig[b] * tp_rr
+            pos_dir = bsig
+            pos_is_re = 0
+            pos_open_ms = t0_ms
+            pos_sl_orig = bar_sl_orig[b]
+            pos_spread = asks[t0] - bids[t0]
+            in_pos = True
+            sum_spread_entry += pos_spread
+            cnt_entry += 1
+
+        # Quét từng tick thực tế trong nến
+        for k in range(t0, t1):
+            t_ms = times_ms[k]
+            bid = bids[k]
+            ask = asks[k]
+
+            tk_day = t_ms // 86_400_000
+            tk_min = (t_ms % 86_400_000) // 60_000
+            tk_dow = (tk_day + 3) % 7
+            if tk_day != cur_day:
+                cur_day = tk_day
+                daily_pnl = 0.0
+
+            tk_weekend = (tk_dow >= 5)
+            tk_fri_close = (tk_dow == 4) and (tk_min >= fri_close_min)
+            tk_in_sess = (
+                (not tk_weekend)
+                and (not tk_fri_close)
+                and (tk_min >= sess_start_min)
+                and (tk_min < sess_end_min)
+            )
+
+            # Đóng vị thế & hủy pending ngay khi chạm mốc Friday Close
+            if tk_fri_close:
+                if in_pos:
+                    exit_p = bid if pos_dir == 1 else ask
+                    pnl = (exit_p - pos_entry) * pos_dir * fixed_lot * contract_size - commission_usd
+                    bal += pnl
+                    daily_pnl += pnl
+                    if pnl > 0.0:
+                        gross_profit += pnl
+                        n_wins += 1
+                    else:
+                        gross_loss += -pnl
+                    n_trades += 1
+                    if bal > peak:
+                        peak = bal
+                    if peak - bal > max_dd:
+                        max_dd = peak - bal
+                    in_pos = False
+                has_pend = False
+                continue
+
+            # Hủy lệnh chờ nếu ra khỏi phiên (23:55-01:05 / cuối tuần)
+            if has_pend and (not tk_in_sess):
+                has_pend = False
+
+            if in_pos and (not tk_weekend):
+                hit_sl = (bid <= pos_sl) if pos_dir == 1 else (ask >= pos_sl)
+                hit_tp = (bid >= pos_tp) if pos_dir == 1 else (ask <= pos_tp)
+
+                if hit_sl:
+                    exit_p = bid if pos_dir == 1 else ask
+                    slip = (pos_sl - exit_p) if pos_dir == 1 else (exit_p - pos_sl)
+                    sum_slip_sl += slip
+                    cnt_sl += 1
+
+                    pnl = (exit_p - pos_entry) * pos_dir * fixed_lot * contract_size - commission_usd
+                    bal += pnl
+                    daily_pnl += pnl
+                    if pnl > 0.0:
+                        gross_profit += pnl
+                        n_wins += 1
+                    else:
+                        gross_loss += -pnl
+                    n_trades += 1
+                    if bal > peak:
+                        peak = bal
+                    if peak - bal > max_dd:
+                        max_dd = peak - bal
+
+                    if record_sl_trades and rec_n < cap:
+                        out_open_ms[rec_n] = pos_open_ms
+                        out_close_ms[rec_n] = t_ms
+                        out_dir[rec_n] = pos_dir
+                        out_is_re[rec_n] = pos_is_re
+                        out_entry[rec_n] = pos_entry
+                        out_sl[rec_n] = pos_sl
+                        out_exit[rec_n] = exit_p
+                        out_spread[rec_n] = pos_spread
+                        out_slip[rec_n] = slip
+                        out_pnl[rec_n] = pnl
+                        rec_n += 1
+
+                    # Chỉ đặt lệnh chờ Stop Re-entry nếu đang trong phiên hợp lệ
+                    if tk_in_sess and (daily_pnl > -daily_loss_limit):
+                        has_pend = True
+                        pend_dir = pos_dir
+                        pend_price = (
+                            pos_entry
+                            if reentry_dist == sl_tight_usd
+                            else (pos_sl + pos_dir * reentry_dist)
+                        )
+                        pend_tp = pos_tp
+                        pend_sl_orig = pos_sl_orig
+                        pend_ready_ms = t_ms + reentry_delay_ms
+                    in_pos = False
+
+                elif hit_tp:
+                    exit_p = pos_tp
+                    pnl = (exit_p - pos_entry) * pos_dir * fixed_lot * contract_size - commission_usd
+                    bal += pnl
+                    daily_pnl += pnl
+                    if pnl > 0.0:
+                        gross_profit += pnl
+                        n_wins += 1
+                    else:
+                        gross_loss += -pnl
+                    n_trades += 1
+                    if bal > peak:
+                        peak = bal
+                    if peak - bal > max_dd:
+                        max_dd = peak - bal
+                    in_pos = False
+                    has_pend = False
+
+            elif has_pend and tk_in_sess and (t_ms >= pend_ready_ms):
+                trig = (ask >= pend_price) if pend_dir == 1 else (bid <= pend_price)
+                if trig and (daily_pnl > -daily_loss_limit):
+                    pos_dir = pend_dir
+                    pos_is_re = 1
+                    pos_open_ms = t_ms
+                    pos_entry = ask if pos_dir == 1 else bid
+                    pos_sl = pos_entry - sl_tight_usd if pos_dir == 1 else pos_entry + sl_tight_usd
+                    pos_tp = pend_tp
+                    pos_sl_orig = pend_sl_orig
+                    pos_spread = ask - bid
+                    in_pos = True
+                    has_pend = False
+                    n_reentries += 1
+                    sum_spread_entry += pos_spread
+                    cnt_entry += 1
+
+            # Cập nhật Floating Equity Max_DD theo từng tick (chuẩn MT5 Strategy Tester)
+            if in_pos:
+                flt_p = bid if pos_dir == 1 else ask
+                eq = bal + (flt_p - pos_entry) * pos_dir * fixed_lot * contract_size
+            else:
+                eq = bal
+            if eq > peak:
+                peak = eq
+            dd_now = peak - eq
+            if dd_now > max_dd:
+                max_dd = dd_now
+
+    net = bal - initial_balance
+    rf = (net / max_dd) if max_dd > 1e-9 else 0.0
+    pf = (gross_profit / gross_loss) if gross_loss > 1e-9 else 0.0
+    wr = (100.0 * n_wins / n_trades) if n_trades > 0 else 0.0
+    avg_slip = (sum_slip_sl / cnt_sl) if cnt_sl > 0 else 0.0
+    avg_spr = (sum_spread_entry / cnt_entry) if cnt_entry > 0 else 0.0
+
+    return (
+        net, max_dd, rf, pf, n_trades, wr, n_reentries, avg_slip, avg_spr,
+        out_open_ms[:rec_n], out_close_ms[:rec_n], out_dir[:rec_n], out_is_re[:rec_n],
+        out_entry[:rec_n], out_sl[:rec_n], out_exit[:rec_n],
+        out_spread[:rec_n], out_slip[:rec_n], out_pnl[:rec_n],
+    )
+
