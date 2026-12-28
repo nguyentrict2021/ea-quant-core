@@ -106,6 +106,7 @@ def get_experiments_csv_path(custom_path: Optional[str] = None) -> str:
 _ALLOW_NO_OVERLAYS = False
 _ALLOW_HARDCODED_STAGE2 = False
 _ALLOW_CUSTOM_INDICATORS = False
+_ALLOW_CUSTOM_SIMULATORS = False
 DEFAULT_DATE_FROM = "2024-01-01"
 DEFAULT_DATE_TO = "2026-12-31"
 _REQUIRE_DATE_RANGE = True
@@ -331,6 +332,18 @@ _VALIDATOR_FIX_DOCS: Dict[str, str] = {
         "# Chỉ cần thêm cột `Set_File` bằng `eui.make_set_link(...)`, `eui.render_table(df)` sẽ TỰ ĐỘNG chèn cột `MQ5_File` (⬇️ .mq5) ngay bên cạnh:\n"
         "row['Set_File'] = eui.make_set_link(f'{PROJECT_NAME}_{TARGET_TF}_{variant}.set', set_txt)\n"
         "tbl_html = eui.render_table(df, title='Stage 3 ...')  # tự sinh thêm cột MQ5_File đã qua Validator!"
+    ),
+    "GITHUB_SIM_CUSTOM_DEF": (
+        "# BẮT BUỘC dùng engine khớp lệnh chuẩn từ GitHub `ea_core.exec_numba` — KHÔNG tự viết `@njit def sim_*` cục bộ trên Colab!\n"
+        "import ea_core.exec_numba as exn\n"
+        "res = exn.simulate_bar_signals(times_ms, bids, asks, bar_t, bar_c, b_first, bar_sig, bar_sl_raw, ...)\n"
+        "# Nếu cần cơ chế khớp lệnh mới (như Pending Stop Re-Entry) chưa có trong `ea_core.exec_numba`:\n"
+        "# Hãy DỪNG LẠI để bổ sung đồng bộ vào GitHub `ea-quant-core` (`exec_numba.py` + `mq5_gen.py`) trước!"
+    ),
+    "CELL_TRADES_SESSION_VIOLATION": (
+        "# Mọi lệnh sinh ra trong BẤT KỲ cell nào đều PHẢI tuân thủ Session Lock 01:05–23:55 Mon–Fri (không mở lệnh cuối tuần/rollover)!\n"
+        "# Dùng engine chuẩn `ea_core.exec_numba.simulate_bar_signals(..., session_start_min=65, session_end_min=1435, fri_close_min=1320)`\n"
+        "# để đảm bảo 0% lệnh mở ngoài phiên và khớp 1:1 với `RiskGuard.mqh` trên MT5."
     ),
 }
 
@@ -606,17 +619,16 @@ def scan_cell_antipatterns(
                 f"(hoặc tắt bắt buộc trong Stage 1 bằng `require_date_range=False`)."
             )
 
-    # 10. Mandatory GitHub Indicators Guard (bắt buộc dùng ea_core.indicators từ GitHub; cấm Colab tự viết hàm / rolling / ewm tính chỉ báo)
+    # 10. Mandatory GitHub Indicators Guard (áp dụng MỌI cell ngoài Stage 1, bất kể title; cấm tự viết hàm / rolling / ewm tính chỉ báo)
     if (
         tree is not None
         and (not _ALLOW_CUSTOM_INDICATORS)
-        and stage_num is not None
-        and stage_num >= 2
+        and stage_num != 1
         and "# skip indicator_guard" not in raw_cell
     ):
         gh_inds = list_github_indicators()
         gh_inds_l = {fn.lower(): fn for fn in gh_inds}
-        stg_lbl = stage_label or _extract_cell_stage_info(raw_cell)[1] or f"Stage {stage_num}"
+        stg_lbl = stage_label or _extract_cell_stage_info(raw_cell)[1] or (f"Stage {stage_num}" if stage_num else "Cell")
 
         def _rhs_has_attr_call(expr: ast.AST, attr_name: str) -> bool:
             for sub in ast.walk(expr):
@@ -697,6 +709,39 @@ def scan_cell_antipatterns(
                     f"[GITHUB_INDICATOR_MISSING] {stg_lbl} chạy backtest nhưng không gọi chỉ báo nào từ GitHub `ea_core.indicators`! "
                     f"Nếu chiến lược cần chỉ báo mới chưa có trên GitHub, hãy DỪNG LẠI để bổ sung vào `ea-quant-core` trước."
                 )
+
+    # 11. Universal Custom Simulator Guard (áp dụng MỌI cell ngoài Stage 1, bất kể title):
+    # Cấm tự viết hàm engine khớp lệnh `@njit def sim_*` / `def simulate_*` / `def backtest_*` cục bộ trên Colab!
+    if (
+        tree is not None
+        and (not _ALLOW_CUSTOM_SIMULATORS)
+        and stage_num != 1
+        and "# skip sim_guard" not in raw_cell
+    ):
+        stg_lbl = stage_label or _extract_cell_stage_info(raw_cell)[1] or (f"Stage {stage_num}" if stage_num else "Cell")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef):
+                fn_l = node.name.lower()
+                is_sim_name = fn_l.startswith(("sim_", "simulate_", "backtest_", "run_sim_"))
+                has_njit = any(
+                    (isinstance(d, ast.Name) and d.id in ("njit", "jit"))
+                    or (isinstance(d, ast.Attribute) and d.attr in ("njit", "jit"))
+                    or (
+                        isinstance(d, ast.Call)
+                        and (
+                            (isinstance(d.func, ast.Name) and d.func.id in ("njit", "jit"))
+                            or (isinstance(d.func, ast.Attribute) and d.func.attr in ("njit", "jit"))
+                        )
+                    )
+                    for d in node.decorator_list
+                )
+                arg_names = {a.arg.lower() for a in node.args.args}
+                takes_ticks = bool({"bids", "asks"} <= arg_names or {"times_ms", "bids"} <= arg_names)
+                if is_sim_name or (has_njit and takes_ticks and not fn_l.endswith("_signals")):
+                    issues.append(
+                        f"[GITHUB_SIM_CUSTOM_DEF] Dòng {node.lineno} ({stg_lbl}): Cấm tự viết engine khớp lệnh cục bộ `def {node.name}(...)` trên Colab! "
+                        f"Hãy dùng `ea_core.exec_numba.simulate_bar_signals(...)` từ GitHub (nếu cần cơ chế khớp lệnh mới, hãy bổ sung vào `ea-quant-core` trước)."
+                    )
 
     return issues
 
@@ -1000,6 +1045,54 @@ def verify_trades_within_date_range(
     return True, f"PASS ({len(ts_ser)} trades within {d0} → {d1})"
 
 
+def verify_trades_session_compliance(
+    trades_df: Any,
+    *,
+    df_name: str = "trades_df",
+    sess_start_min: int = 65,
+    sess_end_min: int = 1435,
+    stage_label: str = "Cell",
+) -> Tuple[bool, str]:
+    """
+    Universal Session & Weekend Guard cho MỌI bảng lệnh mới tạo trong bất kỳ cell nào (bất kể `# @title`):
+      - Chặn mọi lệnh MỞ vào Thứ 7 / Chủ nhật (`dayofweek >= 5`).
+      - Chặn mọi lệnh MỞ ngoài khung phiên `01:05–23:55` (`cur_min < 65` hoặc `cur_min >= 1435`).
+    """
+    if not isinstance(trades_df, pd.DataFrame) or len(trades_df) == 0:
+        return True, "SKIP (empty)"
+
+    o_col = None
+    for c in ("Open_Time_UTC", "Open_Time", "Entry_Time", "OpenTime"):
+        if c in trades_df.columns:
+            o_col = c
+            break
+    if o_col is None:
+        return True, "SKIP (no Open_Time column)"
+
+    ts_ser = pd.to_datetime(trades_df[o_col], errors="coerce")
+    if getattr(ts_ser.dt, "tz", None) is not None:
+        ts_ser = ts_ser.dt.tz_convert("UTC").dt.tz_localize(None)
+    ts_ser = ts_ser.dropna()
+    if len(ts_ser) == 0:
+        return True, "SKIP (no valid timestamps)"
+
+    mins = ts_ser.dt.hour * 60 + ts_ser.dt.minute
+    wknd_mask = ts_ser.dt.dayofweek >= 5
+    outsess_mask = (mins < int(sess_start_min)) | (mins >= int(sess_end_min))
+    bad_mask = wknd_mask | outsess_mask
+    n_bad = int(bad_mask.sum())
+    if n_bad > 0:
+        n_wknd = int(wknd_mask.sum())
+        n_out = int((outsess_mask & (~wknd_mask)).sum())
+        samples = [t.strftime("%Y-%m-%d %H:%M:%S") for t in ts_ser[bad_mask].head(5)]
+        return False, (
+            f"Phát hiện **{n_bad}/{len(ts_ser)} lệnh vi phạm khóa phiên** trong `{df_name}` ({stage_label}): "
+            f"Mở ngoài phiên ({sess_start_min//60:02d}:{sess_start_min%60:02d}–{sess_end_min//60:02d}:{sess_end_min%60:02d}): {n_out} | "
+            f"Mở Thứ 7/CN: {n_wknd}. Ví dụ: {', '.join(samples)}."
+        )
+    return True, f"PASS ({len(ts_ser)} trades in session)"
+
+
 def enable_changelog_guard(
     stage_pattern: str = r"^\s*#\s*@title\b.*?\bStage\s+(\d+)",
     required_call: str = "append_stage_changelog",
@@ -1008,6 +1101,7 @@ def enable_changelog_guard(
     allow_no_overlays: bool = False,
     allow_hardcoded_stage2: bool = False,
     allow_custom_indicators: bool = False,
+    allow_custom_simulators: bool = False,
     require_date_range: Optional[bool] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
@@ -1035,11 +1129,12 @@ def enable_changelog_guard(
         Xác minh THỰC TẾ mọi cell Stage (kể cả Stage 1) đã thực thi `append_stage_changelog(...)`,
         không dùng `df.to_html()` thô, và ghi đầy đủ 100% các bảng vừa hiển thị trên Colab.
     """
-    global _CHANGELOG_GUARD_REGISTERED, _ALLOW_NO_OVERLAYS, _ALLOW_HARDCODED_STAGE2, _ALLOW_CUSTOM_INDICATORS
+    global _CHANGELOG_GUARD_REGISTERED, _ALLOW_NO_OVERLAYS, _ALLOW_HARDCODED_STAGE2, _ALLOW_CUSTOM_INDICATORS, _ALLOW_CUSTOM_SIMULATORS
     global _REQUIRE_DATE_RANGE, _PROJECT_DATE_FROM, _PROJECT_DATE_TO
     _ALLOW_NO_OVERLAYS = bool(allow_no_overlays)
     _ALLOW_HARDCODED_STAGE2 = bool(allow_hardcoded_stage2)
     _ALLOW_CUSTOM_INDICATORS = bool(allow_custom_indicators)
+    _ALLOW_CUSTOM_SIMULATORS = bool(allow_custom_simulators)
 
     ip = get_ipython()
     ns_s1 = getattr(ip, "user_ns", None) if ip is not None else None
@@ -1074,10 +1169,16 @@ def enable_changelog_guard(
                     pass
 
     stage_re = re.compile(stage_pattern, re.IGNORECASE | re.MULTILINE)
-    cell_clock = {"start_ts": datetime.now(timezone.utc).timestamp()}
+    cell_clock = {"start_ts": datetime.now(timezone.utc).timestamp(), "df_ids": {}}
 
     def _pre_check_cell(info):
         cell_clock["start_ts"] = datetime.now(timezone.utc).timestamp()
+        # Snapshot các DataFrame hiện có trong RAM để phát hiện mọi bảng lệnh mới tạo trong cell này
+        cell_clock["df_ids"] = {
+            k: id(v)
+            for k, v in ip.user_ns.items()
+            if not k.startswith("_") and isinstance(v, pd.DataFrame)
+        }
         try:
             from . import ui as _eui
             _eui._RENDERED_TABLES_IN_CELL.clear()
@@ -1087,23 +1188,22 @@ def enable_changelog_guard(
             return
         code = (getattr(info, "raw_cell", "") or "")
         stg_num, stg_label, cell_title = _extract_cell_stage_info(code, stage_re)
-        if stg_num is None and not stg_label:
-            return
+        eff_label = stg_label or cell_title or "Cell"
         proj_nb = ip.user_ns.get("PROJECT_NOTEBOOK")
         issues = scan_cell_antipatterns(
-            code, project_notebook=proj_nb, stage_num=stg_num, known_ns=ip.user_ns, stage_label=stg_label
+            code, project_notebook=proj_nb, stage_num=stg_num, known_ns=ip.user_ns, stage_label=eff_label
         )
         if issues:
             doc_txt = _pick_static_fix_docs(issues)
             li_html = "".join(f"<li style='margin:3px 0;'>{it}</li>" for it in issues)
             title_sub = (
                 f"<div style='color:#d29922;font-size:11.5px;margin-top:2px;'>Block: {cell_title}</div>"
-                if cell_title and cell_title.lower() != stg_label.lower() else ""
+                if cell_title and cell_title.lower() != eff_label.lower() else ""
             )
             display(HTML(
                 f"<div style='margin:8px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
                 f"border-radius:6px;color:#ffa198;font-size:12.5px;'>"
-                f"<b style='color:#f85149;'>🛡️ VALIDATOR STATIC GUARD [{stg_label}] PHÁT HIỆN {len(issues)} LỖI CODE TRƯỚC KHI CHẠY:</b>"
+                f"<b style='color:#f85149;'>🛡️ VALIDATOR STATIC GUARD [{eff_label}] PHÁT HIỆN {len(issues)} LỖI CODE TRƯỚC KHI CHẠY:</b>"
                 f"{title_sub}"
                 f"<ul style='margin:6px 0 0 18px;padding:0;'>{li_html}</ul>"
                 f"{_validator_doc_html(doc_txt)}"
@@ -1111,7 +1211,7 @@ def enable_changelog_guard(
             ))
             if strict:
                 raise RuntimeError(
-                    f"⛔ [VALIDATOR STATIC GUARD — {stg_label}] Chặn chạy cell ({cell_title or stg_label}) vì phát hiện lỗi hardcode/logic:\n"
+                    f"⛔ [VALIDATOR STATIC GUARD — {eff_label}] Chặn chạy cell ({cell_title or eff_label}) vì phát hiện lỗi hardcode/logic:\n"
                     + "\n".join(f"  - {it}" for it in issues)
                     + f"\n\n📖 HƯỚNG DẪN SỬA NHANH:\n{doc_txt}"
                 )
@@ -1119,13 +1219,49 @@ def enable_changelog_guard(
         # Kiểm tra CHART_OVERLAYS ngay trước khi chạy Stage 6 Release
         if stg_num == 6 and ("run_stage6_standard" in code or "run_stage6_release" in code):
             if "series_dict=" not in code and "chart_overlays=" not in code:
-                validate_chart_overlays(ip.user_ns, strict=strict, stage_name=f"{stg_label} Release")
+                validate_chart_overlays(ip.user_ns, strict=strict, stage_name=f"{eff_label} Release")
 
     def _post_check_cell(result):
         code = (getattr(result.info, "raw_cell", "") or "")
         if result.error_in_exec is not None or result.error_before_exec is not None:
             return
         stg_num, stg_label, cell_title = _extract_cell_stage_info(code, stage_re)
+        eff_label = stg_label or cell_title or "Cell"
+
+        # TẦNG 1 — UNIVERSAL CELL GUARD (chạy trên MỌI cell ngoài Stage 1, bất kể # @title đặt tên gì!):
+        # Quét mọi bảng lệnh DataFrame mới được tạo/cập nhật trong cell để chặn lệnh mở ngoài phiên 01:05–23:55 / cuối tuần!
+        if stg_num != 1 and "# skip session_guard" not in code:
+            prev_ids = cell_clock.get("df_ids") or {}
+            skip_prefixes = ("mt5_", "parity_", "diff_", "missed_", "extra_", "audit_")
+            for _vn, _val in list(ip.user_ns.items()):
+                if _vn.startswith("_") or _vn.lower().startswith(skip_prefixes):
+                    continue
+                if not isinstance(_val, pd.DataFrame) or len(_val) == 0:
+                    continue
+                if prev_ids.get(_vn) == id(_val):
+                    continue
+                if not any(c in _val.columns for c in ("Open_Time_UTC", "Open_Time", "Entry_Time", "OpenTime")):
+                    continue
+                ok_sess, det_sess = verify_trades_session_compliance(_val, df_name=_vn, stage_label=eff_label)
+                if not ok_sess:
+                    doc_sess = _VALIDATOR_FIX_DOCS["CELL_TRADES_SESSION_VIOLATION"]
+                    msg_sess = (
+                        f"⛔ [CELL_TRADES_SESSION_VIOLATION — {eff_label}] {det_sess}\n\n"
+                        f"📖 HƯỚNG DẪN SỬA NHANH:\n{doc_sess}"
+                    )
+                    display(HTML(
+                        f"<div style='margin:10px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+                        f"border-radius:6px;color:#ffa198;font-size:12.5px;font-family:Segoe UI,Arial,sans-serif;'>"
+                        f"<b style='color:#f85149;'>⛔ LỆNH MỞ NGOÀI PHIÊN / CUỐI TUẦN ({eff_label} — {_vn})</b><br>"
+                        f"{det_sess}"
+                        f"{_validator_doc_html(doc_sess)}"
+                        f"</div>"
+                    ))
+                    if strict:
+                        raise RuntimeError(msg_sess)
+                    break
+
+        # TẦNG 2 — STAGE-SPECIFIC GUARDS (chỉ áp dụng cho các cell có # @title Stage 1..6)
         if stg_num is None and not stg_label:
             return
 
