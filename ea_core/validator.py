@@ -345,6 +345,13 @@ _VALIDATOR_FIX_DOCS: Dict[str, str] = {
         "# Dùng engine chuẩn `ea_core.exec_numba.simulate_bar_signals(..., session_start_min=65, session_end_min=1435, fri_close_min=1320)`\n"
         "# để đảm bảo 0% lệnh mở ngoài phiên và khớp 1:1 với `RiskGuard.mqh` trên MT5."
     ),
+    "STAGE1_PIP_MISSING_NO_DEPS": (
+        "# Khi cài `ea-quant-core` trên Colab, LUÔN thêm `--no-deps` và dùng `sys.executable -m pip` (hoặc `%pip`) để không ghi đè `numpy`/`numba`/`scipy`:\n"
+        "import sys, subprocess, importlib\n"
+        "subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', '--no-deps', '--force-reinstall', '--no-cache-dir',\n"
+        "                       'git+https://github.com/nguyentrict2021/ea-quant-core.git'])\n"
+        "importlib.invalidate_caches()"
+    ),
 }
 
 _BASE_REF_KEY_NAMES = (
@@ -426,10 +433,28 @@ def scan_cell_antipatterns(
     if not raw_cell or "# skip static_guard" in raw_cell:
         return issues
 
+    # 0. Kiểm tra lệnh pip install ea-quant-core thiếu --no-deps (dễ ghi đè numpy gây vỡ numba/scipy & ép Colab restart)
+    for _ln_idx, _ln in enumerate(raw_cell.splitlines(), start=1):
+        _s = _ln.strip()
+        if not _s or _s.startswith("#"):
+            continue
+        if ("pip" in _s and "install" in _s and "ea-quant-core" in _s and "--no-deps" not in _s):
+            issues.append(
+                f"[STAGE1_PIP_MISSING_NO_DEPS] Dòng {_ln_idx}: Cài `ea-quant-core` thiếu cờ `--no-deps` "
+                f"(có thể ghi đè `numpy` gây xung đột `numba`/`scipy` và ép Colab reset session!). "
+                f"Hãy thêm `--no-deps` và dùng `sys.executable -m pip` (hoặc `%pip`)."
+            )
+
+    # Làm sạch dòng IPython magic/shell (%... / !...) giữ nguyên thụt lề & số dòng để ast.parse không bị SyntaxError
+    _ast_src = "\n".join(
+        ((ln[:len(ln) - len(ln.lstrip())] + "pass") if ln.lstrip().startswith(("%", "!")) else ln)
+        for ln in raw_cell.splitlines()
+    )
+
     tree = None
     # 1 & 5. AST checks: hardcoded len assert + illegal Stage-1-only flag overrides
     try:
-        tree = ast.parse(raw_cell)
+        tree = ast.parse(_ast_src)
         for node in ast.walk(tree):
             if isinstance(node, ast.Assert) and isinstance(node.test, ast.Compare):
                 left = node.test.left

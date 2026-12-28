@@ -16,7 +16,7 @@ Thư viện chỉ báo định lượng **Single Source of Truth** dùng chung c
 ## Cài đặt trực tiếp từ GitHub
 - **Python (Colab / Local):**
   ```bash
-  pip install "ea-quant-core @ git+https://github.com/nguyentrict2021/ea-quant-core.git"
+  pip install --no-deps "ea-quant-core @ git+https://github.com/nguyentrict2021/ea-quant-core.git"
   ```
 - **TypeScript / Web (`package.json`):**
   ```json
