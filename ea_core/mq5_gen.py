@@ -268,9 +268,109 @@ input int           InpSlippagePoints  = {slippage};     // Max Deviation (point
 input bool          InpShowDashboard   = true;   // Show On-Chart Pro Dashboard
 input bool          InpDrawIndicators  = true;   // Auto-Draw Strategy Indicators on Chart
 
+//--- Telegram Alerts + Chart Screenshot (Auto-Disabled in Strategy Tester)
+input bool          InpUseTelegram     = false;  // Enable Telegram Photo Alerts
+input string        InpTgBotToken      = "";     // Telegram Bot Token
+input string        InpTgChatID        = "";     // Telegram Chat ID
+input bool          InpTgOnCondPass    = true;   // Send Photo when a Condition turns PASS
+input bool          InpTgOnOpen        = true;   // Send Photo when Trade Opens
+input bool          InpTgOnClose       = true;   // Send Photo when Trade Closes
+
 //--- 1:1 Diagnostic Logger (Optional)
 input string        InpDebugBarTime    = "";     // Debug Bar Time (e.g. "2026.11.02 01:15")
 input int           InpDebugPadBars    = 1;      // Debug +/- Pad Bars"""
+
+
+def _render_common_live_and_tg_block(ea_name: str, variant: str, tf_str: str) -> str:
+    ea_lbl = f"{ea_name} {variant}"
+    return f"""//+------------------------------------------------------------------+
+//| Live 1s Timer Refresh (Clock + Bid/Ask + Bal/Eq/Flt always live) |
+//+------------------------------------------------------------------+
+void OnTimer()
+{{
+   if(!InpShowDashboard || !EAQ_IsVisualChart()) return;
+   ulong tk = 0; ENUM_POSITION_TYPE pt = POSITION_TYPE_BUY; double op = 0, sl = 0, tp = 0;
+   bool hasPos = EAQ_HasOpenPosition(_Symbol, InpMagicNumber, tk, pt, op, sl, tp);
+   bool mktOK  = EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin);
+   bool friCut = EAQ_IsFridayCutoff(InpFriCloseMin);
+   string stStr  = friCut ? "FRI_CUTOFF" : (mktOK ? "LIVE" : "WKND_PAUSE");
+   string posStr = hasPos ? ((pt == POSITION_TYPE_BUY) ? "BUY" : "SELL") : "FLAT";
+   g_dash.RefreshLive(stStr, posStr);
+}}
+
+//+------------------------------------------------------------------+
+//| Edge-Triggered Condition PASS -> Telegram + Chart Screenshot     |
+//+------------------------------------------------------------------+
+void EAQ_CheckAndNotifyCondPass(
+   const string stStr,
+   const string b1, const bool bOk1,
+   const string b2, const bool bOk2,
+   const string b3, const bool bOk3,
+   const string s1, const bool sOk1,
+   const string s2, const bool sOk2,
+   const string s3, const bool sOk3,
+   const double todayPnL
+)
+{{
+   static bool s_inited = false;
+   static bool pB1 = false, pB2 = false, pB3 = false;
+   static bool pS1 = false, pS2 = false, pS3 = false;
+
+   if(!s_inited)
+   {{
+      pB1 = bOk1; pB2 = bOk2; pB3 = bOk3;
+      pS1 = sOk1; pS2 = sOk2; pS3 = sOk3;
+      s_inited = true;
+      return;
+   }}
+
+   if(InpTgOnCondPass && g_tg.IsEnabled())
+   {{
+      string newlyPassed = "";
+      if(!pB1 && bOk1) newlyPassed += "BUY "  + b1 + "\\n";
+      if(!pB2 && bOk2) newlyPassed += "BUY "  + b2 + "\\n";
+      if(!pB3 && bOk3) newlyPassed += "BUY "  + b3 + "\\n";
+      if(!pS1 && sOk1) newlyPassed += "SELL " + s1 + "\\n";
+      if(!pS2 && sOk2) newlyPassed += "SELL " + s2 + "\\n";
+      if(!pS3 && sOk3) newlyPassed += "SELL " + s3 + "\\n";
+
+      if(StringLen(newlyPassed) > 0)
+         g_tg.SendEventAlert("COND_PASS", "{ea_lbl}", _Symbol, "{tf_str}", stStr, newlyPassed, todayPnL, InpMaxDailyLoss);
+   }}
+
+   pB1 = bOk1; pB2 = bOk2; pB3 = bOk3;
+   pS1 = sOk1; pS2 = sOk2; pS3 = sOk3;
+}}
+
+//+------------------------------------------------------------------+
+//| Trade Close Auto-Detector -> Telegram + Chart Screenshot         |
+//+------------------------------------------------------------------+
+void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &request, const MqlTradeResult &result)
+{{
+   if(!InpTgOnClose || !g_tg.IsEnabled()) return;
+   if(trans.type != TRADE_TRANSACTION_DEAL_ADD || trans.deal == 0) return;
+   if(!HistoryDealSelect(trans.deal)) return;
+   if(HistoryDealGetString(trans.deal, DEAL_SYMBOL) != _Symbol) return;
+   if(HistoryDealGetInteger(trans.deal, DEAL_MAGIC) != InpMagicNumber) return;
+
+   ENUM_DEAL_ENTRY entry = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(trans.deal, DEAL_ENTRY);
+   if(entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_INOUT) return;
+
+   double pnl    = HistoryDealGetDouble(trans.deal, DEAL_PROFIT)
+                 + HistoryDealGetDouble(trans.deal, DEAL_SWAP)
+                 + HistoryDealGetDouble(trans.deal, DEAL_COMMISSION);
+   double price  = HistoryDealGetDouble(trans.deal, DEAL_PRICE);
+   double vol    = HistoryDealGetDouble(trans.deal, DEAL_VOLUME);
+   long   reason = HistoryDealGetInteger(trans.deal, DEAL_REASON);
+   string rsnStr = (reason == DEAL_REASON_TP) ? "TP" : ((reason == DEAL_REASON_SL) ? "SL" : "CLOSE");
+
+   bool mktOK  = EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin);
+   bool friCut = EAQ_IsFridayCutoff(InpFriCloseMin);
+   string stStr = friCut ? "FRI_CUTOFF" : (mktOK ? "LIVE" : "WKND_PAUSE");
+   double todayPnL = EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber);
+   string det = StringFormat("Closed %.2f lot @ %.2f | Reason: %s | Deal PnL: %+.2f USD", vol, price, rsnStr, pnl);
+   g_tg.SendEventAlert("CLOSE_" + rsnStr, "{ea_lbl}", _Symbol, "{tf_str}", stStr, det, todayPnL, InpMaxDailyLoss);
+}}"""
 
 
 # ==============================================================================
@@ -295,7 +395,8 @@ def _gen_bbwidth_adx(ea_name: str, variant: str, symbol: str, tf_str: str, param
     warmup  = int(_pget(params, ("InpWarmupBars", "WARMUP_BARS"), 100))
 
     risk_inputs = _render_common_risk_inputs(params, magic_default=202636)
-    manage_fn = _render_common_manage_block(tf_enum)
+    manage_fn   = _render_common_manage_block(tf_enum)
+    live_tg_fn  = _render_common_live_and_tg_block(ea_name, variant, tf_str)
 
     return f"""//+------------------------------------------------------------------+
 //|  {ea_name}_{variant}.mq5
@@ -310,6 +411,7 @@ def _gen_bbwidth_adx(ea_name: str, variant: str, symbol: str, tf_str: str, param
 #include <EAQuant\\RiskGuard.mqh>
 #include <EAQuant\\Indicators.mqh>
 #include <EAQuant\\Dashboard.mqh>
+#include <EAQuant\\TelegramNotifier.mqh>
 
 //--- Modular Signal Conditions (MUST be input string + EAQ_ParseCond)
 input string        InpBBBuyCond       = {_mql_str(bb_buy)};   // BB Buy Condition
@@ -332,7 +434,8 @@ input int           InpWarmupBars      = {warmup};     // Warmup Bars
 {risk_inputs}
 
 CEAQTrade        trade;
-CEAQProDashboard g_dash;
+CEAQProDashboard  g_dash;
+CTelegramNotifier g_tg;
 int       hBB  = INVALID_HANDLE;
 int       hADX = INVALID_HANDLE;
 int       hATR = INVALID_HANDLE;
@@ -372,11 +475,14 @@ int OnInit()
       EAQ_ChartAddIndicator(hATR, 2);
    }}
    g_dash.Init("EAQ_PRO_", StringFormat("{ea_name} {variant} | %s {tf_str} [Fixed %.2f]", _Symbol, InpFixedLot), InpShowDashboard);
+   g_tg.Init(InpTgBotToken, InpTgChatID, InpUseTelegram);
+   if(EAQ_IsVisualChart()) EventSetTimer(1);
    return INIT_SUCCEEDED;
 }}
 
 void OnDeinit(const int reason)
 {{
+   EventKillTimer();
    g_dash.Destroy();
    ObjectsDeleteAll(0, "EAQ_OV_");
    if(hBB  != INVALID_HANDLE) IndicatorRelease(hBB);
@@ -389,6 +495,8 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    g_dash.OnChartEvent(id, sparam);
 }}
 
+{live_tg_fn}
+
 {manage_fn}
 
 //+------------------------------------------------------------------+
@@ -399,7 +507,16 @@ void OnTick()
    if(isNewBar) g_lastBarTime = barTime;
 
    ManageOpenPosition(isNewBar);
-   if(!isNewBar) return;
+   if(!isNewBar)
+   {{
+      if(InpShowDashboard && EAQ_IsVisualChart())
+      {{
+         static datetime s_lastUiTs = 0;
+         datetime nowTs = TimeCurrent();
+         if(nowTs != s_lastUiTs) {{ s_lastUiTs = nowTs; g_dash.RefreshLive(); }}
+      }}
+      return;
+   }}
    if(iBars(_Symbol, {tf_enum}) < InpWarmupBars + InpBBWMaPeriod + InpBBWSqueezeLB + 5) return;
 
    ulong tk = 0; ENUM_POSITION_TYPE pt = POSITION_TYPE_BUY; double op = 0, sl = 0, tp = 0;
@@ -470,6 +587,16 @@ void OnTick()
          todayPnL, InpMaxDailyLoss, posStr, lastStr, atrBuf[0]
       );
    }}
+   EAQ_CheckAndNotifyCondPass(
+      friCut ? "FRI_CUTOFF" : (mktOK ? "LIVE" : "WKND_PAUSE"),
+      StringFormat("[1]SQZ BBW=%.5f", bbw1), sqzExpOK,
+      StringFormat("[2]ADX %.2f>%.1f", adxBuf[0], InpADXMin), adxAllOK,
+      StringFormat("[3]BB_UP C1=%.2f>%.2f", c1, bbUp1), (bbBuyOK && c1 > o1),
+      StringFormat("[1]SQZ BBW=%.5f", bbw1), sqzExpOK,
+      StringFormat("[2]ADX %.2f>%.1f", adxBuf[0], InpADXMin), adxAllOK,
+      StringFormat("[3]BB_LO C1=%.2f<%.2f", c1, bbLo1), (bbSellOK && c1 < o1),
+      todayPnL
+   );
 
    if(hasPos || !mktOK || friCut) return;
    if(InpMaxDailyLoss > 0.0 && todayPnL <= -InpMaxDailyLoss) return;
@@ -494,6 +621,10 @@ void OnTick()
       {{
          g_virtSL       = virtSL;
          g_initRiskDist = slDist;
+         if(InpTgOnOpen && g_tg.IsEnabled())
+            g_tg.SendEventAlert("OPEN_BUY", "{ea_name} {variant}", _Symbol, "{tf_str}", "LIVE",
+               StringFormat("BUY %.2f lot @ %.2f | VirtSL: %.2f | HardSL: %.2f | TP: %.2f", InpFixedLot, entry, virtSL, hardSL, tpPrc),
+               EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber), InpMaxDailyLoss);
       }}
    }}
    else if(sellSig)
@@ -506,6 +637,10 @@ void OnTick()
       {{
          g_virtSL       = virtSL;
          g_initRiskDist = slDist;
+         if(InpTgOnOpen && g_tg.IsEnabled())
+            g_tg.SendEventAlert("OPEN_SELL", "{ea_name} {variant}", _Symbol, "{tf_str}", "LIVE",
+               StringFormat("SELL %.2f lot @ %.2f | VirtSL: %.2f | HardSL: %.2f | TP: %.2f", InpFixedLot, entry, virtSL, hardSL, tpPrc),
+               EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber), InpMaxDailyLoss);
       }}
    }}
 }}
@@ -530,6 +665,7 @@ def _gen_vwap_ema_retest(ea_name: str, variant: str, symbol: str, tf_str: str, p
 
     risk_inputs = _render_common_risk_inputs(params, magic_default=202650)
     manage_fn   = _render_common_manage_block(tf_enum)
+    live_tg_fn  = _render_common_live_and_tg_block(ea_name, variant, tf_str)
 
     return f"""//+------------------------------------------------------------------+
 //|  {ea_name}_{variant}.mq5
@@ -544,6 +680,7 @@ def _gen_vwap_ema_retest(ea_name: str, variant: str, symbol: str, tf_str: str, p
 #include <EAQuant\\RiskGuard.mqh>
 #include <EAQuant\\Indicators.mqh>
 #include <EAQuant\\Dashboard.mqh>
+#include <EAQuant\\TelegramNotifier.mqh>
 
 //--- Modular Signal Conditions (input string + EAQ_ParseCond)
 input string        InpTrendBuyCond    = {_mql_str(trend_b)};    // VWAP vs EMA Buy Cond
@@ -565,7 +702,8 @@ input double        InpTPRR            = {tp_rr:.4g};    // TP Risk:Reward Ratio
 {risk_inputs}
 
 CEAQTrade        trade;
-CEAQProDashboard g_dash;
+CEAQProDashboard  g_dash;
+CTelegramNotifier g_tg;
 int       hEMA = INVALID_HANDLE;
 int       hATR = INVALID_HANDLE;
 int       g_trBuy = 0, g_trSell = 0, g_vwBuy = 0, g_vwSell = 0, g_emBuy = 0, g_emSell = 0;
@@ -598,11 +736,14 @@ int OnInit()
       EAQ_ChartAddIndicator(hATR, 1);
    }}
    g_dash.Init("EAQ_PRO_", StringFormat("{ea_name} {variant} | %s {tf_str} [Fixed %.2f]", _Symbol, InpFixedLot), InpShowDashboard);
+   g_tg.Init(InpTgBotToken, InpTgChatID, InpUseTelegram);
+   if(EAQ_IsVisualChart()) EventSetTimer(1);
    return INIT_SUCCEEDED;
 }}
 
 void OnDeinit(const int reason)
 {{
+   EventKillTimer();
    g_dash.Destroy();
    ObjectsDeleteAll(0, "EAQ_OV_");
    if(hEMA != INVALID_HANDLE) IndicatorRelease(hEMA);
@@ -614,6 +755,8 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    g_dash.OnChartEvent(id, sparam);
 }}
 
+{live_tg_fn}
+
 {manage_fn}
 
 //+------------------------------------------------------------------+
@@ -624,7 +767,16 @@ void OnTick()
    if(isNewBar) g_lastBarTime = barTime;
 
    ManageOpenPosition(isNewBar);
-   if(!isNewBar) return;
+   if(!isNewBar)
+   {{
+      if(InpShowDashboard && EAQ_IsVisualChart())
+      {{
+         static datetime s_lastUiTs = 0;
+         datetime nowTs = TimeCurrent();
+         if(nowTs != s_lastUiTs) {{ s_lastUiTs = nowTs; g_dash.RefreshLive(); }}
+      }}
+      return;
+   }}
    if(iBars(_Symbol, {tf_enum}) < MathMax(InpEMAPeriod, InpSwingLB) + 25) return;
 
    ulong tk = 0; ENUM_POSITION_TYPE pt = POSITION_TYPE_BUY; double op = 0, sl = 0, tp = 0;
@@ -692,6 +844,16 @@ void OnTick()
          todayPnL, InpMaxDailyLoss, posStr, lastStr, atr1
       );
    }}
+   EAQ_CheckAndNotifyCondPass(
+      friCut ? "FRI_CUTOFF" : (mktOK ? "LIVE" : "WKND_PAUSE"),
+      StringFormat("[1]TRD VWAP=%.2f>EMA=%.2f", vwap1, emaBuf[0]), trBuyOK,
+      StringFormat("[2]RET C1=%.2f VWAP=%.2f", c1, vwap1), (vwBuyOK && emBuyOK),
+      StringFormat("[3]VOL %.0f>%.0f", vol1, volMa * InpVolMult), volOK,
+      StringFormat("[1]TRD VWAP=%.2f<EMA=%.2f", vwap1, emaBuf[0]), trSellOK,
+      StringFormat("[2]RET C1=%.2f VWAP=%.2f", c1, vwap1), (vwSellOK && emSellOK),
+      StringFormat("[3]VOL %.0f>%.0f", vol1, volMa * InpVolMult), volOK,
+      todayPnL
+   );
 
    if(hasPos || !mktOK || friCut) return;
    if(InpMaxDailyLoss > 0.0 && todayPnL <= -InpMaxDailyLoss) return;
@@ -724,6 +886,10 @@ void OnTick()
       {{
          g_virtSL       = virtSL;
          g_initRiskDist = slDist;
+         if(InpTgOnOpen && g_tg.IsEnabled())
+            g_tg.SendEventAlert("OPEN_BUY", "{ea_name} {variant}", _Symbol, "{tf_str}", "LIVE",
+               StringFormat("BUY %.2f lot @ %.2f | VirtSL: %.2f | HardSL: %.2f | TP: %.2f", InpFixedLot, entry, virtSL, hardSL, tpPrc),
+               EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber), InpMaxDailyLoss);
       }}
    }}
    else if(sellSig)
@@ -736,6 +902,10 @@ void OnTick()
       {{
          g_virtSL       = virtSL;
          g_initRiskDist = slDist;
+         if(InpTgOnOpen && g_tg.IsEnabled())
+            g_tg.SendEventAlert("OPEN_SELL", "{ea_name} {variant}", _Symbol, "{tf_str}", "LIVE",
+               StringFormat("SELL %.2f lot @ %.2f | VirtSL: %.2f | HardSL: %.2f | TP: %.2f", InpFixedLot, entry, virtSL, hardSL, tpPrc),
+               EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber), InpMaxDailyLoss);
       }}
    }}
 }}
@@ -758,6 +928,7 @@ def _gen_supertrend_vwap(ea_name: str, variant: str, symbol: str, tf_str: str, p
 
     risk_inputs = _render_common_risk_inputs(params, magic_default=202670)
     manage_fn   = _render_common_manage_block(tf_enum)
+    live_tg_fn  = _render_common_live_and_tg_block(ea_name, variant, tf_str)
 
     return f"""//+------------------------------------------------------------------+
 //|  {ea_name}_{variant}.mq5
@@ -772,6 +943,7 @@ def _gen_supertrend_vwap(ea_name: str, variant: str, symbol: str, tf_str: str, p
 #include <EAQuant\\RiskGuard.mqh>
 #include <EAQuant\\Indicators.mqh>
 #include <EAQuant\\Dashboard.mqh>
+#include <EAQuant\\TelegramNotifier.mqh>
 
 input string        InpSTBuyCond       = {_mql_str(st_b)};
 input string        InpSTSellCond      = {_mql_str(st_s)};
@@ -789,7 +961,8 @@ input double        InpExtraPips       = {ex_pips:.4g};
 {risk_inputs}
 
 CEAQTrade        trade;
-CEAQProDashboard g_dash;
+CEAQProDashboard  g_dash;
+CTelegramNotifier g_tg;
 int       hEMA = INVALID_HANDLE;
 int       g_stB = 0, g_stS = 0, g_vwB = 0, g_vwS = 0, g_emB = 0, g_emS = 0;
 datetime  g_lastBarTime = 0;
@@ -817,11 +990,14 @@ int OnInit()
       if(InpDrawIndicators) EAQ_ChartAddIndicator(hEMA, 0);
    }}
    g_dash.Init("EAQ_PRO_", StringFormat("{ea_name} {variant} | %s {tf_str} [Fixed %.2f]", _Symbol, InpFixedLot), InpShowDashboard);
+   g_tg.Init(InpTgBotToken, InpTgChatID, InpUseTelegram);
+   if(EAQ_IsVisualChart()) EventSetTimer(1);
    return INIT_SUCCEEDED;
 }}
 
 void OnDeinit(const int reason)
 {{
+   EventKillTimer();
    g_dash.Destroy();
    ObjectsDeleteAll(0, "EAQ_OV_");
    if(hEMA != INVALID_HANDLE) IndicatorRelease(hEMA);
@@ -832,6 +1008,8 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    g_dash.OnChartEvent(id, sparam);
 }}
 
+{live_tg_fn}
+
 {manage_fn}
 
 void OnTick()
@@ -841,7 +1019,16 @@ void OnTick()
    if(isNewBar) g_lastBarTime = barTime;
 
    ManageOpenPosition(isNewBar);
-   if(!isNewBar) return;
+   if(!isNewBar)
+   {{
+      if(InpShowDashboard && EAQ_IsVisualChart())
+      {{
+         static datetime s_lastUiTs = 0;
+         datetime nowTs = TimeCurrent();
+         if(nowTs != s_lastUiTs) {{ s_lastUiTs = nowTs; g_dash.RefreshLive(); }}
+      }}
+      return;
+   }}
    if(iBars(_Symbol, {tf_enum}) < MathMax(InpEMAPeriod, InpSTPeriod) + 50) return;
 
    ulong tk = 0; ENUM_POSITION_TYPE pt = POSITION_TYPE_BUY; double op = 0, sl = 0, tp = 0;
@@ -913,6 +1100,16 @@ void OnTick()
          todayPnL, InpMaxDailyLoss, posStr, lastStr, MathAbs(c1 - st1)
       );
    }}
+   EAQ_CheckAndNotifyCondPass(
+      friCut ? "FRI_CUTOFF" : (mktOK ? "LIVE" : "WKND_PAUSE"),
+      StringFormat("[1]ST_BULL=%.2f", st1), stBuyOK,
+      StringFormat("[2]VWAP C1=%.2f>%.2f", c1, vwap1), vwBuyOK,
+      StringFormat("[3]EMA C1=%.2f>%.2f", c1, ema1), emBuyOK,
+      StringFormat("[1]ST_BEAR=%.2f", st1), stSellOK,
+      StringFormat("[2]VWAP C1=%.2f<%.2f", c1, vwap1), vwSellOK,
+      StringFormat("[3]EMA C1=%.2f<%.2f", c1, ema1), emSellOK,
+      todayPnL
+   );
 
    if(hasPos || !mktOK || friCut) return;
    if(InpMaxDailyLoss > 0.0 && todayPnL <= -InpMaxDailyLoss) return;
@@ -938,6 +1135,10 @@ void OnTick()
       {{
          g_virtSL       = virtSL;
          g_initRiskDist = slDist;
+         if(InpTgOnOpen && g_tg.IsEnabled())
+            g_tg.SendEventAlert("OPEN_BUY", "{ea_name} {variant}", _Symbol, "{tf_str}", "LIVE",
+               StringFormat("BUY %.2f lot @ %.2f | VirtSL: %.2f | HardSL: %.2f | TP: %.2f", InpFixedLot, entry, virtSL, hardSL, tpPrc),
+               EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber), InpMaxDailyLoss);
       }}
    }}
    else
@@ -949,6 +1150,10 @@ void OnTick()
       {{
          g_virtSL       = virtSL;
          g_initRiskDist = slDist;
+         if(InpTgOnOpen && g_tg.IsEnabled())
+            g_tg.SendEventAlert("OPEN_SELL", "{ea_name} {variant}", _Symbol, "{tf_str}", "LIVE",
+               StringFormat("SELL %.2f lot @ %.2f | VirtSL: %.2f | HardSL: %.2f | TP: %.2f", InpFixedLot, entry, virtSL, hardSL, tpPrc),
+               EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber), InpMaxDailyLoss);
       }}
    }}
 }}
@@ -970,6 +1175,8 @@ def _gen_hybrid(
         "inpmaxslusd", "inpmaxdailyloss", "inpsessionstartmin", "inpsessionendmin",
         "inpfriclosemin", "inpslonbarclose", "inppipsize", "inpmagicnumber",
         "inpslippagepoints", "inpshowdashboard", "inpdrawindicators",
+        "inpusetelegram", "inptgbottoken", "inptgchatid",
+        "inptgoncondpass", "inptgonopen", "inptgonclose",
         "inpdebugbartime", "inpdebugpadbars", "inptprr",
     }
     extra_inputs: List[str] = []
@@ -994,6 +1201,7 @@ def _gen_hybrid(
     tp_rr = float(_pget(params, ("InpTPRR", "TP_RR", "tp_rr"), 2.0))
     risk_inputs = _render_common_risk_inputs(params, magic_default=202699)
     manage_fn   = _render_common_manage_block(tf_enum)
+    live_tg_fn  = _render_common_live_and_tg_block(ea_name, variant, tf_str)
 
     signal_body = custom_signal_mql5.strip() or (
         "   // TODO: Insert strategy-specific closed-bar (shift=1) signal logic here.\n"
@@ -1015,6 +1223,7 @@ def _gen_hybrid(
 #include <EAQuant\\RiskGuard.mqh>
 #include <EAQuant\\Indicators.mqh>
 #include <EAQuant\\Dashboard.mqh>
+#include <EAQuant\\TelegramNotifier.mqh>
 
 //--- Strategy Inputs (Synced from Colab .set / params)
 {chr(10).join(extra_inputs) if extra_inputs else "// (No extra strategy inputs)"}
@@ -1023,7 +1232,8 @@ input double        InpTPRR            = {tp_rr:.4g};    // TP Risk:Reward Ratio
 {risk_inputs}
 
 CEAQTrade        trade;
-CEAQProDashboard g_dash;
+CEAQProDashboard  g_dash;
+CTelegramNotifier g_tg;
 datetime  g_lastBarTime = 0;
 double    g_virtSL       = 0.0;
 double    g_initRiskDist = 0.0;
@@ -1035,11 +1245,14 @@ int OnInit()
    trade.SetDeviationInPoints(InpSlippagePoints);
    trade.ConfigureGuard(InpMaxSLUSD, InpSLOnBarClose, {tf_enum}, InpSessionStartMin, InpSessionEndMin, InpFriCloseMin, 10, true);
    g_dash.Init("EAQ_PRO_", StringFormat("{ea_name} {variant} | %s {tf_str} [Fixed %.2f]", _Symbol, InpFixedLot), InpShowDashboard);
+   g_tg.Init(InpTgBotToken, InpTgChatID, InpUseTelegram);
+   if(EAQ_IsVisualChart()) EventSetTimer(1);
    return INIT_SUCCEEDED;
 }}
 
 void OnDeinit(const int reason)
 {{
+   EventKillTimer();
    g_dash.Destroy();
    ObjectsDeleteAll(0, "EAQ_OV_");
 }}
@@ -1048,6 +1261,8 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
 {{
    g_dash.OnChartEvent(id, sparam);
 }}
+
+{live_tg_fn}
 
 {manage_fn}
 
@@ -1066,7 +1281,16 @@ void OnTick()
    if(isNewBar) g_lastBarTime = barTime;
 
    ManageOpenPosition(isNewBar);
-   if(!isNewBar) return;
+   if(!isNewBar)
+   {{
+      if(InpShowDashboard && EAQ_IsVisualChart())
+      {{
+         static datetime s_lastUiTs = 0;
+         datetime nowTs = TimeCurrent();
+         if(nowTs != s_lastUiTs) {{ s_lastUiTs = nowTs; g_dash.RefreshLive(); }}
+      }}
+      return;
+   }}
 
    ulong tk = 0; ENUM_POSITION_TYPE pt; double op = 0, sl = 0, tp = 0;
    if(EAQ_HasOpenPosition(_Symbol, InpMagicNumber, tk, pt, op, sl, tp)) return;
@@ -1098,6 +1322,10 @@ void OnTick()
       {{
          g_virtSL       = virtSL;
          g_initRiskDist = slDist;
+         if(InpTgOnOpen && g_tg.IsEnabled())
+            g_tg.SendEventAlert("OPEN_BUY", "{ea_name} {variant}", _Symbol, "{tf_str}", "LIVE",
+               StringFormat("BUY %.2f lot @ %.2f | VirtSL: %.2f | HardSL: %.2f | TP: %.2f", InpFixedLot, entry, virtSL, hardSL, tpPrc),
+               EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber), InpMaxDailyLoss);
       }}
    }}
    else
@@ -1110,6 +1338,10 @@ void OnTick()
       {{
          g_virtSL       = virtSL;
          g_initRiskDist = slDist;
+         if(InpTgOnOpen && g_tg.IsEnabled())
+            g_tg.SendEventAlert("OPEN_SELL", "{ea_name} {variant}", _Symbol, "{tf_str}", "LIVE",
+               StringFormat("SELL %.2f lot @ %.2f | VirtSL: %.2f | HardSL: %.2f | TP: %.2f", InpFixedLot, entry, virtSL, hardSL, tpPrc),
+               EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber), InpMaxDailyLoss);
       }}
    }}
 }}
