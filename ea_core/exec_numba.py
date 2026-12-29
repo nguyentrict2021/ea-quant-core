@@ -537,6 +537,11 @@ def simulate_stop_reentry(
     sum_spread_entry = 0.0
     cnt_entry = 0
 
+    # Pending order fill telemetry:
+    # [0..4] BUY  (placed, filled, canceled_newbar, canceled_sess, rejected_stoplevel)
+    # [5..9] SELL (placed, filled, canceled_newbar, canceled_sess, rejected_stoplevel)
+    pend_stats = np.zeros(10, dtype=np.int64)
+
     cur_day = -1
     daily_pnl = 0.0
 
@@ -576,6 +581,11 @@ def simulate_stop_reentry(
 
         # Hủy lệnh chờ nếu hết phiên / đổi tín hiệu / cuối tuần
         if has_pend and (bsig != pend_dir or (not t0_in_sess)):
+            off_s = 0 if pend_dir == 1 else 5
+            if not t0_in_sess:
+                pend_stats[off_s + 3] += 1
+            else:
+                pend_stats[off_s + 2] += 1
             has_pend = False
 
         # Đóng lệnh cuối tuần (Friday Close) ở Bid/Ask thực tế
@@ -597,7 +607,10 @@ def simulate_stop_reentry(
                     max_dd = peak - bal
                 in_pos = False
                 pos_swap = 0.0
-            has_pend = False
+            if has_pend:
+                off_s = 0 if pend_dir == 1 else 5
+                pend_stats[off_s + 3] += 1
+                has_pend = False
             continue
 
         # Mở lệnh mới từ tín hiệu nến (chỉ trong phiên Mon-Fri 01:05-23:55)
@@ -630,6 +643,7 @@ def simulate_stop_reentry(
                         cand_p = (asks[t0] - off) if bsig == 1 else (bids[t0] + off)
                     cand_sl = (cand_p - sl_tight_usd) if bsig == 1 else (cand_p + sl_tight_usd)
                     cand_tp = (cand_p + bar_sl_orig[b] * tp_rr) if bsig == 1 else (cand_p - bar_sl_orig[b] * tp_rr)
+                    off_s = 0 if bsig == 1 else 5
                     if _is_valid_mt5_pending(bsig, entry_mode, cand_p, cand_sl, cand_tp, bids[t0], asks[t0], stop_level_usd):
                         has_pend = True
                         pend_dir = bsig
@@ -639,6 +653,9 @@ def simulate_stop_reentry(
                         pend_tp = cand_tp
                         pend_sl_orig = bar_sl_orig[b]
                         pend_ready_ms = t0_ms
+                        pend_stats[off_s + 0] += 1
+                    else:
+                        pend_stats[off_s + 4] += 1
 
         # Quét từng tick thực tế trong nến
         for k in range(t0, t1):
@@ -686,14 +703,20 @@ def simulate_stop_reentry(
                         max_dd = peak - bal
                     in_pos = False
                     pos_swap = 0.0
-                has_pend = False
+                if has_pend:
+                    off_s = 0 if pend_dir == 1 else 5
+                    pend_stats[off_s + 3] += 1
+                    has_pend = False
                 continue
 
             # Hủy lệnh chờ nếu ra khỏi phiên (23:55-01:05 / cuối tuần)
             if has_pend and (not tk_in_sess):
+                off_s = 0 if pend_dir == 1 else 5
+                pend_stats[off_s + 3] += 1
                 has_pend = False
 
-            if in_pos and (not tk_weekend):
+            # Chỉ khớp SL/TP khi đang trong khung phiên hợp lệ (01:05-23:55 Mon-Fri, không đóng lúc thị trường đóng/rollover)
+            if in_pos and tk_in_sess:
                 hit_sl = (bid <= pos_sl) if pos_dir == 1 else (ask >= pos_sl)
                 hit_tp = (bid >= pos_tp) if pos_dir == 1 else (ask <= pos_tp)
 
@@ -741,6 +764,7 @@ def simulate_stop_reentry(
                         else:                  # BUY_LIMIT / SELL_LIMIT (pullback deeper)
                             cand_p = pos_sl - pos_dir * reentry_dist
                         cand_sl = (cand_p - sl_tight_usd) if pos_dir == 1 else (cand_p + sl_tight_usd)
+                        off_s = 0 if pos_dir == 1 else 5
                         if _is_valid_mt5_pending(pos_dir, reentry_mode, cand_p, cand_sl, pos_tp, bid, ask, stop_level_usd):
                             has_pend = True
                             pend_dir = pos_dir
@@ -750,6 +774,9 @@ def simulate_stop_reentry(
                             pend_tp = pos_tp
                             pend_sl_orig = pos_sl_orig
                             pend_ready_ms = t_ms + reentry_delay_ms
+                            pend_stats[off_s + 0] += 1
+                        else:
+                            pend_stats[off_s + 4] += 1
                     in_pos = False
                     pos_swap = 0.0
 
@@ -780,6 +807,8 @@ def simulate_stop_reentry(
                     trig = (ask <= pend_price) if pend_dir == 1 else (bid >= pend_price)
                     fill_p = pend_price
                 if trig and (daily_pnl > -daily_loss_limit):
+                    off_s = 0 if pend_dir == 1 else 5
+                    pend_stats[off_s + 1] += 1
                     pos_dir = pend_dir
                     pos_is_re = pend_is_re
                     pos_open_ms = t_ms
@@ -820,6 +849,8 @@ def simulate_stop_reentry(
         out_open_ms[:rec_n], out_close_ms[:rec_n], out_dir[:rec_n], out_is_re[:rec_n],
         out_entry[:rec_n], out_sl[:rec_n], out_exit[:rec_n],
         out_spread[:rec_n], out_slip[:rec_n], out_pnl[:rec_n],
+        pend_stats,
     )
+
 
 
