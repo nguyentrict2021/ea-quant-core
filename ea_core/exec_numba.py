@@ -545,7 +545,7 @@ def simulate_stop_reentry(
     cur_day = -1
     daily_pnl = 0.0
 
-    for b in range(n_bars - 1):
+    for b in range(1, n_bars - 1):
         t0 = bar_first_tick[b]
         t1 = bar_first_tick[b + 1]
         if t0 >= n_ticks:
@@ -555,7 +555,9 @@ def simulate_stop_reentry(
         if t1 <= t0:
             continue
 
-        bsig = bar_sig[b]
+        # ZERO LOOK-AHEAD (1:1 MT5 shift=1): tại đầu nến `b` chỉ được đọc tín hiệu của nến ĐÃ ĐÓNG `b - 1`
+        bsig = bar_sig[b - 1]
+        sl_orig_use = bar_sl_orig[b - 1]
         t0_ms = times_ms[t0]
         day_id = t0_ms // 86_400_000
         t0_min = (t0_ms % 86_400_000) // 60_000
@@ -613,23 +615,23 @@ def simulate_stop_reentry(
                 has_pend = False
             continue
 
-        # Mở lệnh mới từ tín hiệu nến (chỉ trong phiên Mon-Fri 01:05-23:55)
-        if (not in_pos) and (not has_pend) and bsig != 0 and t0_in_sess and (daily_pnl > -daily_loss_limit):
+        # Mở lệnh mới từ tín hiệu nến đã đóng `b - 1` (chỉ trong phiên Mon-Fri 01:05-23:55)
+        if (not in_pos) and (not has_pend) and bsig != 0 and (not np.isnan(sl_orig_use)) and sl_orig_use > 0.0 and t0_in_sess and (daily_pnl > -daily_loss_limit):
             sl_ok = (stop_level_usd <= 0.0) or (sl_tight_usd >= stop_level_usd - 1e-9)
             if sl_ok:
                 if entry_mode == 0:  # BUY_MARKET / SELL_MARKET
                     if bsig == 1:
                         pos_entry = asks[t0]
                         pos_sl = pos_entry - sl_tight_usd
-                        pos_tp = pos_entry + bar_sl_orig[b] * tp_rr
+                        pos_tp = pos_entry + sl_orig_use * tp_rr
                     else:
                         pos_entry = bids[t0]
                         pos_sl = pos_entry + sl_tight_usd
-                        pos_tp = pos_entry - bar_sl_orig[b] * tp_rr
+                        pos_tp = pos_entry - sl_orig_use * tp_rr
                     pos_dir = bsig
                     pos_is_re = 0
                     pos_open_ms = t0_ms
-                    pos_sl_orig = bar_sl_orig[b]
+                    pos_sl_orig = sl_orig_use
                     pos_spread = asks[t0] - bids[t0]
                     pos_swap = 0.0
                     in_pos = True
@@ -642,7 +644,7 @@ def simulate_stop_reentry(
                     else:                # BUY_LIMIT / SELL_LIMIT
                         cand_p = (asks[t0] - off) if bsig == 1 else (bids[t0] + off)
                     cand_sl = (cand_p - sl_tight_usd) if bsig == 1 else (cand_p + sl_tight_usd)
-                    cand_tp = (cand_p + bar_sl_orig[b] * tp_rr) if bsig == 1 else (cand_p - bar_sl_orig[b] * tp_rr)
+                    cand_tp = (cand_p + sl_orig_use * tp_rr) if bsig == 1 else (cand_p - sl_orig_use * tp_rr)
                     off_s = 0 if bsig == 1 else 5
                     if _is_valid_mt5_pending(bsig, entry_mode, cand_p, cand_sl, cand_tp, bids[t0], asks[t0], stop_level_usd):
                         has_pend = True
@@ -651,7 +653,7 @@ def simulate_stop_reentry(
                         pend_is_re = 0
                         pend_price = cand_p
                         pend_tp = cand_tp
-                        pend_sl_orig = bar_sl_orig[b]
+                        pend_sl_orig = sl_orig_use
                         pend_ready_ms = t0_ms
                         pend_stats[off_s + 0] += 1
                     else:
