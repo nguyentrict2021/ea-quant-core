@@ -352,6 +352,13 @@ _VALIDATOR_FIX_DOCS: Dict[str, str] = {
         "                       'git+https://github.com/nguyentrict2021/ea-quant-core.git'])\n"
         "importlib.invalidate_caches()"
     ),
+    "SUSPICIOUS_RF_ANOMALY": (
+        "# Cảnh báo bất thường định lượng (RF > 25 hoặc PF > 5 với >= 100 lệnh) — RẤT DỄ DO LOOK-AHEAD BIAS HOẶC ZERO-COST!\n"
+        "# Kiểm tra ngay 3 điểm trước khi mang sang MT5:\n"
+        "# 1. Tín hiệu vào lệnh có đọc đúng nến đã đóng `b - 1` (MT5 shift=1) hay đang nhìn trước nến `b`?\n"
+        "# 2. Đã bật phí thực tế (`commission_usd=0.07`, `stop_level_usd=0.20`, `swap_long_per_lot`) chưa?\n"
+        "# 3. Chạy Stage 4 đối chiếu 1:1 với MT5 Strategy Tester (Every tick based on real ticks) để xác nhận!"
+    ),
 }
 
 _BASE_REF_KEY_NAMES = (
@@ -1070,6 +1077,56 @@ def verify_trades_within_date_range(
     return True, f"PASS ({len(ts_ser)} trades within {d0} → {d1})"
 
 
+def check_rf_anomaly(
+    summary_df: Any,
+    *,
+    df_name: str = "summary_df",
+    rf_warn: float = 25.0,
+    pf_warn: float = 5.0,
+    min_trades: int = 100,
+    stage_label: str = "Cell",
+) -> Tuple[bool, str]:
+    """
+    Phát hiện chỉ số RF / PF cao bất thường (RF > 25 hoặc PF > 5 với >= 100 lệnh)
+    để cảnh báo sớm Look-Ahead Bias hoặc Zero-Cost trước khi đưa sang MT5.
+    """
+    if summary_df is None or not isinstance(summary_df, pd.DataFrame) or len(summary_df) == 0:
+        return True, "skip"
+
+    rf_col = next((c for c in ("RF", "Recovery_Factor", "rf") if c in summary_df.columns), None)
+    pf_col = next((c for c in ("PF", "Profit_Factor", "pf") if c in summary_df.columns), None)
+    tr_col = next((c for c in ("Trades", "Total_Trades", "trades", "N_Trades") if c in summary_df.columns), None)
+    var_col = next((c for c in ("Variant", "Plan", "Model", "Strategy", "Name") if c in summary_df.columns), None)
+
+    if (rf_col is None and pf_col is None) or tr_col is None:
+        return True, "skip"
+
+    flagged: List[str] = []
+    for idx, row in summary_df.iterrows():
+        try:
+            n_tr = float(row[tr_col])
+        except Exception:
+            continue
+        if np.isnan(n_tr) or n_tr < min_trades:
+            continue
+        rf_v = float(row[rf_col]) if rf_col is not None else 0.0
+        pf_v = float(row[pf_col]) if pf_col is not None else 0.0
+        if (rf_col is not None and not np.isnan(rf_v) and rf_v > rf_warn) or (
+            pf_col is not None and not np.isnan(pf_v) and pf_v > pf_warn
+        ):
+            lbl = str(row[var_col]) if var_col is not None else f"row#{idx}"
+            flagged.append(f"<b>{lbl}</b> (RF={rf_v:.2f}, PF={pf_v:.2f}, Trades={int(n_tr):,})")
+
+    if flagged:
+        return False, (
+            f"Phát hiện {len(flagged)} biến thể trong `{df_name}` ({stage_label}) vượt ngưỡng cảnh báo "
+            f"(RF > {rf_warn:.0f} hoặc PF > {pf_warn:.1f} với ≥ {min_trades} lệnh): "
+            + "; ".join(flagged[:5])
+            + ". Nghi ngờ <b>Look-Ahead Bias (`b` thay vì `b-1`)</b> hoặc <b>chưa tính phí Commission/StopLevel</b>!"
+        )
+    return True, "PASS"
+
+
 def verify_trades_session_compliance(
     trades_df: Any,
     *,
@@ -1284,6 +1341,25 @@ def enable_changelog_guard(
                     ))
                     if strict:
                         raise RuntimeError(msg_sess)
+                    break
+
+            # TẦNG 1C — UNIVERSAL RF/PF ANOMALY SANITY WARNING (không chặn chạy, chỉ cảnh báo sớm Look-Ahead/Zero-Cost)
+            for _vn, _val in list(ip.user_ns.items()):
+                if _vn.startswith("_") or not isinstance(_val, pd.DataFrame) or len(_val) == 0:
+                    continue
+                if prev_ids.get(_vn) == id(_val):
+                    continue
+                _anom_ok, _anom_msg = check_rf_anomaly(_val, df_name=_vn, stage_label=eff_label)
+                if not _anom_ok:
+                    doc_an = _VALIDATOR_FIX_DOCS["SUSPICIOUS_RF_ANOMALY"]
+                    display(HTML(
+                        f"<div style='margin:10px 0;padding:10px 14px;background:#2d220a;border:1px solid #d29922;"
+                        f"border-radius:6px;color:#f2cc60;font-size:12.5px;font-family:Segoe UI,Arial,sans-serif;'>"
+                        f"<b style='color:#d29922;'>⚠️ [SUSPICIOUS_RF_ANOMALY — {eff_label} / {_vn}] CẢNH BÁO HIỆU SUẤT CAO BẤT THƯỜNG:</b><br>"
+                        f"{_anom_msg}"
+                        f"{_validator_doc_html(doc_an)}"
+                        f"</div>"
+                    ))
                     break
 
         # TẦNG 2 — STAGE-SPECIFIC GUARDS (chỉ áp dụng cho các cell có # @title Stage 1..6)
