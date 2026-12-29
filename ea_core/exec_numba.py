@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
-from numba import njit
+from ea_core.compat import jit_optional as njit
 from ea_core import apply_sl_cap, is_in_session
 
 # MT5 Order Execution Modes (1:1 parity with ENUM_EAQ_ORDER_MODE in RiskGuard.mqh)
