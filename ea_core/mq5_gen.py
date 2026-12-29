@@ -146,8 +146,11 @@ void ManageOpenPosition(bool isNewBar)
       // Process armed Stop/Limit Re-Entry after SL hit (1:1 Colab parity)
       if(InpUseStopReentry && g_reentryArmed)
       {{
-         if(!EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin) || EAQ_IsFridayCutoff(InpFriCloseMin))
+         bool mktAllow = EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin);
+         bool friCut   = EAQ_IsFridayCutoff(InpFriCloseMin);
+         if(!mktAllow || friCut)
          {{
+            PrintFormat("[EAQ_REENTRY] SKIPPED: Market/Session blocked (mktAllow=%d friCut=%d)", (int)mktAllow, (int)friCut);
             g_reentryArmed = false;
             EAQ_CancelAllPending(_Symbol, InpMagicNumber);
             return;
@@ -155,28 +158,47 @@ void ManageOpenPosition(bool isNewBar)
          ulong pTk = 0; ENUM_ORDER_TYPE pType = ORDER_TYPE_BUY_STOP;
          if(EAQ_HasPendingOrder(_Symbol, InpMagicNumber, pTk, pType))
          {{
+            PrintFormat("[EAQ_REENTRY] SKIPPED: Pending order #%I64u already exists (type=%d)", pTk, (int)pType);
             g_reentryArmed = false;
             return;
          }}
-         if(GetTickCount64() >= g_reentryReadyMs)
+         ulong nowMs = EAQ_NowMs();
+         if(nowMs >= g_reentryReadyMs)
          {{
             double todayPnL = EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber);
-            if(InpMaxDailyLoss <= 0.0 || todayPnL > -InpMaxDailyLoss)
+            if(InpMaxDailyLoss > 0.0 && todayPnL <= -InpMaxDailyLoss)
             {{
-               double pPrc = NormalizeDouble(g_reentryPrice, _Digits);
-               double pSL  = NormalizeDouble((g_reentryDir == 1) ? (pPrc - InpSLTightUSD) : (pPrc + InpSLTightUSD), _Digits);
-               double pTP  = NormalizeDouble(g_reentryTP, _Digits);
-               if(g_reentryOrderMode == EAQ_ORDER_LIMIT)
-               {{
-                  if(g_reentryDir == 1) trade.BuyLimit(InpFixedLot, pPrc, _Symbol, pSL, pTP, ORDER_TIME_GTC, 0, "EAQ_ReEntry_LIMIT");
-                  else                  trade.SellLimit(InpFixedLot, pPrc, _Symbol, pSL, pTP, ORDER_TIME_GTC, 0, "EAQ_ReEntry_LIMIT");
-               }}
-               else
-               {{
-                  if(g_reentryDir == 1) trade.BuyStop(InpFixedLot, pPrc, _Symbol, pSL, pTP, ORDER_TIME_GTC, 0, "EAQ_ReEntry_STOP");
-                  else                  trade.SellStop(InpFixedLot, pPrc, _Symbol, pSL, pTP, ORDER_TIME_GTC, 0, "EAQ_ReEntry_STOP");
-               }}
+               PrintFormat("[EAQ_REENTRY] SKIPPED: Daily loss limit reached (todayPnL=%.2f <= -%.2f)", todayPnL, InpMaxDailyLoss);
+               g_reentryArmed = false;
+               return;
             }}
+            double askNow   = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+            double bidNow   = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+            double stopDist = EAQ_GetStopLevelDist(_Symbol, InpMinStopLevelPts);
+            double pPrc = NormalizeDouble(g_reentryPrice, _Digits);
+            double pSL  = NormalizeDouble((g_reentryDir == 1) ? (pPrc - InpSLTightUSD) : (pPrc + InpSLTightUSD), _Digits);
+            double pTP  = NormalizeDouble(g_reentryTP, _Digits);
+            bool sent = false;
+            if(g_reentryOrderMode == EAQ_ORDER_LIMIT)
+            {{
+               if(g_reentryDir == 1) sent = trade.BuyLimit(InpFixedLot, pPrc, _Symbol, pSL, pTP, ORDER_TIME_GTC, 0, "EAQ_ReEntry_LIMIT");
+               else                  sent = trade.SellLimit(InpFixedLot, pPrc, _Symbol, pSL, pTP, ORDER_TIME_GTC, 0, "EAQ_ReEntry_LIMIT");
+            }}
+            else
+            {{
+               if(g_reentryDir == 1) sent = trade.BuyStop(InpFixedLot, pPrc, _Symbol, pSL, pTP, ORDER_TIME_GTC, 0, "EAQ_ReEntry_STOP");
+               else                  sent = trade.SellStop(InpFixedLot, pPrc, _Symbol, pSL, pTP, ORDER_TIME_GTC, 0, "EAQ_ReEntry_STOP");
+            }}
+            if(sent)
+               PrintFormat("[EAQ_REENTRY] PLACED %s_%s @ %.2f | SL=%.2f TP=%.2f | Bid=%.2f Ask=%.2f | ret=%u (%s)",
+                           (g_reentryDir == 1 ? "BUY" : "SELL"),
+                           (g_reentryOrderMode == EAQ_ORDER_LIMIT ? "LIMIT" : "STOP"),
+                           pPrc, pSL, pTP, bidNow, askNow, trade.ResultRetcode(), trade.ResultRetcodeDescription());
+            else
+               PrintFormat("[EAQ_REENTRY] FAILED %s_%s @ %.2f | SL=%.2f TP=%.2f | Bid=%.2f Ask=%.2f | StopDist=%.3f | ret=%u (%s)",
+                           (g_reentryDir == 1 ? "BUY" : "SELL"),
+                           (g_reentryOrderMode == EAQ_ORDER_LIMIT ? "LIMIT" : "STOP"),
+                           pPrc, pSL, pTP, bidNow, askNow, stopDist, trade.ResultRetcode(), trade.ResultRetcodeDescription());
             g_reentryArmed = false;
          }}
       }}
@@ -488,7 +510,8 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
    if(trans.type != TRADE_TRANSACTION_DEAL_ADD || trans.deal == 0) return;
    if(!HistoryDealSelect(trans.deal)) return;
    if(HistoryDealGetString(trans.deal, DEAL_SYMBOL) != _Symbol) return;
-   if(HistoryDealGetInteger(trans.deal, DEAL_MAGIC) != InpMagicNumber) return;
+   if(!EAQ_IsOurDeal(trans.deal, InpMagicNumber)) return;
+   if(!HistoryDealSelect(trans.deal)) return; // re-select after HistorySelectByPosition
 
    ENUM_DEAL_ENTRY entry = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(trans.deal, DEAL_ENTRY);
    if(entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_INOUT) return;
@@ -501,9 +524,13 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
    long   reason = HistoryDealGetInteger(trans.deal, DEAL_REASON);
 
    // Arm Pending Stop/Limit Re-Entry after SL hit (1:1 Colab parity)
-   if(InpUseStopReentry && g_lastEntryDir != 0)
+   if(InpUseStopReentry)
    {{
-      if(reason == DEAL_REASON_SL)
+      if(g_lastEntryDir == 0)
+      {{
+         PrintFormat("[EAQ_REENTRY] SKIP ARM: g_lastEntryDir==0 (deal #%I64u reason=%I64d)", trans.deal, reason);
+      }}
+      else if(reason == DEAL_REASON_SL)
       {{
          g_reentryArmed = true;
          g_reentryDir   = g_lastEntryDir;
@@ -514,12 +541,21 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
                              ? g_lastEntryPrice
                              : (price + g_lastEntryDir * InpReentryDist);
          g_reentryTP      = g_lastEntryTP;
-         g_reentryReadyMs = GetTickCount64() + (ulong)MathMax(0, InpReentryDelayMs);
+         g_reentryReadyMs = EAQ_NowMs() + (ulong)MathMax(0, InpReentryDelayMs);
+         PrintFormat("[EAQ_REENTRY] ARMED %s_%s @ %.2f | TP=%.2f | SL_Exit=%.2f | Delay=%dms (nowMs=%I64u readyMs=%I64u)",
+                     (g_reentryDir == 1 ? "BUY" : "SELL"),
+                     (g_reentryOrderMode == EAQ_ORDER_LIMIT ? "LIMIT" : "STOP"),
+                     g_reentryPrice, g_reentryTP, price, InpReentryDelayMs, EAQ_NowMs(), g_reentryReadyMs);
       }}
       else if(reason == DEAL_REASON_TP)
       {{
          g_reentryArmed = false;
          EAQ_CancelAllPending(_Symbol, InpMagicNumber);
+         PrintFormat("[EAQ_REENTRY] DISARMED on TP (deal #%I64u @ %.2f)", trans.deal, price);
+      }}
+      else
+      {{
+         PrintFormat("[EAQ_REENTRY] NOT ARMED: close reason=%I64d (not DEAL_REASON_SL=%d)", reason, DEAL_REASON_SL);
       }}
    }}
 
@@ -691,6 +727,41 @@ double              g_lastEntryPrice   = 0.0;
 double              g_lastEntryTP      = 0.0;
 
 //+------------------------------------------------------------------+
+//| Helper: Current tick timestamp in ms (works in Tester AND Live!) |
+//+------------------------------------------------------------------+
+ulong EAQ_NowMs()
+{{
+   MqlTick tk;
+   if(SymbolInfoTick(_Symbol, tk) && tk.time_msc > 0)
+      return (ulong)tk.time_msc;
+   return (ulong)TimeCurrent() * 1000;
+}}
+
+//+------------------------------------------------------------------+
+//| Helper: Check if closing deal belongs to this EA (SL/TP safe!)   |
+//| MT5 server-side SL/TP deals often have DEAL_MAGIC == 0, so we    |
+//| verify the opening DEAL_ENTRY_IN of the same DEAL_POSITION_ID.   |
+//+------------------------------------------------------------------+
+bool EAQ_IsOurDeal(const ulong dealTicket, const long magic)
+{{
+   if(HistoryDealGetInteger(dealTicket, DEAL_MAGIC) == magic)
+      return true;
+   long posId = HistoryDealGetInteger(dealTicket, DEAL_POSITION_ID);
+   if(posId <= 0) return false;
+   if(!HistorySelectByPosition(posId)) return false;
+   int total = HistoryDealsTotal();
+   for(int i = 0; i < total; i++)
+   {{
+      ulong tk = HistoryDealGetTicket(i);
+      if(tk == 0) continue;
+      ENUM_DEAL_ENTRY en = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(tk, DEAL_ENTRY);
+      if((en == DEAL_ENTRY_IN || en == DEAL_ENTRY_INOUT) && HistoryDealGetInteger(tk, DEAL_MAGIC) == magic)
+         return true;
+   }}
+   return false;
+}}
+
+//+------------------------------------------------------------------+
 int OnInit()
 {{
    g_bbBuyMode  = EAQ_ParseCond(InpBBBuyCond,  true);
@@ -860,7 +931,10 @@ void OnTick()
    int curSigDir = buySig ? 1 : (sellSig ? -1 : 0);
    if((InpUseStopReentry || g_entryOrderMode != EAQ_ORDER_MARKET) && (curSigDir != g_lastEntryDir))
    {{
-      EAQ_CancelAllPending(_Symbol, InpMagicNumber);
+      int _nCanc = EAQ_CancelAllPending(_Symbol, InpMagicNumber);
+      if(_nCanc > 0 || g_reentryArmed)
+         PrintFormat("[EAQ_REENTRY] CANCELED on new bar (curSig=%d != lastDir=%d | deletedPending=%d | wasArmed=%d)",
+                     curSigDir, g_lastEntryDir, _nCanc, (int)g_reentryArmed);
       g_reentryArmed = false;
    }}
    ulong _pTk = 0; ENUM_ORDER_TYPE _pTp = ORDER_TYPE_BUY_STOP;
@@ -1024,6 +1098,41 @@ double              g_lastEntryPrice   = 0.0;
 double              g_lastEntryTP      = 0.0;
 
 //+------------------------------------------------------------------+
+//| Helper: Current tick timestamp in ms (works in Tester AND Live!) |
+//+------------------------------------------------------------------+
+ulong EAQ_NowMs()
+{{
+   MqlTick tk;
+   if(SymbolInfoTick(_Symbol, tk) && tk.time_msc > 0)
+      return (ulong)tk.time_msc;
+   return (ulong)TimeCurrent() * 1000;
+}}
+
+//+------------------------------------------------------------------+
+//| Helper: Check if closing deal belongs to this EA (SL/TP safe!)   |
+//| MT5 server-side SL/TP deals often have DEAL_MAGIC == 0, so we    |
+//| verify the opening DEAL_ENTRY_IN of the same DEAL_POSITION_ID.   |
+//+------------------------------------------------------------------+
+bool EAQ_IsOurDeal(const ulong dealTicket, const long magic)
+{{
+   if(HistoryDealGetInteger(dealTicket, DEAL_MAGIC) == magic)
+      return true;
+   long posId = HistoryDealGetInteger(dealTicket, DEAL_POSITION_ID);
+   if(posId <= 0) return false;
+   if(!HistorySelectByPosition(posId)) return false;
+   int total = HistoryDealsTotal();
+   for(int i = 0; i < total; i++)
+   {{
+      ulong tk = HistoryDealGetTicket(i);
+      if(tk == 0) continue;
+      ENUM_DEAL_ENTRY en = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(tk, DEAL_ENTRY);
+      if((en == DEAL_ENTRY_IN || en == DEAL_ENTRY_INOUT) && HistoryDealGetInteger(tk, DEAL_MAGIC) == magic)
+         return true;
+   }}
+   return false;
+}}
+
+//+------------------------------------------------------------------+
 int OnInit()
 {{
    g_trBuy  = EAQ_ParseCond(InpTrendBuyCond,  true);
@@ -1183,7 +1292,10 @@ void OnTick()
    int curSigDir = buySig ? 1 : (sellSig ? -1 : 0);
    if((InpUseStopReentry || g_entryOrderMode != EAQ_ORDER_MARKET) && (curSigDir != g_lastEntryDir))
    {{
-      EAQ_CancelAllPending(_Symbol, InpMagicNumber);
+      int _nCanc = EAQ_CancelAllPending(_Symbol, InpMagicNumber);
+      if(_nCanc > 0 || g_reentryArmed)
+         PrintFormat("[EAQ_REENTRY] CANCELED on new bar (curSig=%d != lastDir=%d | deletedPending=%d | wasArmed=%d)",
+                     curSigDir, g_lastEntryDir, _nCanc, (int)g_reentryArmed);
       g_reentryArmed = false;
    }}
    ulong _pTk = 0; ENUM_ORDER_TYPE _pTp = ORDER_TYPE_BUY_STOP;
@@ -1345,6 +1457,41 @@ int                 g_lastEntryDir     = 0;
 double              g_lastEntryPrice   = 0.0;
 double              g_lastEntryTP      = 0.0;
 
+//+------------------------------------------------------------------+
+//| Helper: Current tick timestamp in ms (works in Tester AND Live!) |
+//+------------------------------------------------------------------+
+ulong EAQ_NowMs()
+{{
+   MqlTick tk;
+   if(SymbolInfoTick(_Symbol, tk) && tk.time_msc > 0)
+      return (ulong)tk.time_msc;
+   return (ulong)TimeCurrent() * 1000;
+}}
+
+//+------------------------------------------------------------------+
+//| Helper: Check if closing deal belongs to this EA (SL/TP safe!)   |
+//| MT5 server-side SL/TP deals often have DEAL_MAGIC == 0, so we    |
+//| verify the opening DEAL_ENTRY_IN of the same DEAL_POSITION_ID.   |
+//+------------------------------------------------------------------+
+bool EAQ_IsOurDeal(const ulong dealTicket, const long magic)
+{{
+   if(HistoryDealGetInteger(dealTicket, DEAL_MAGIC) == magic)
+      return true;
+   long posId = HistoryDealGetInteger(dealTicket, DEAL_POSITION_ID);
+   if(posId <= 0) return false;
+   if(!HistorySelectByPosition(posId)) return false;
+   int total = HistoryDealsTotal();
+   for(int i = 0; i < total; i++)
+   {{
+      ulong tk = HistoryDealGetTicket(i);
+      if(tk == 0) continue;
+      ENUM_DEAL_ENTRY en = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(tk, DEAL_ENTRY);
+      if((en == DEAL_ENTRY_IN || en == DEAL_ENTRY_INOUT) && HistoryDealGetInteger(tk, DEAL_MAGIC) == magic)
+         return true;
+   }}
+   return false;
+}}
+
 int OnInit()
 {{
    g_stB = EAQ_ParseCond(InpSTBuyCond,    true);
@@ -1495,7 +1642,10 @@ void OnTick()
    int curSigDir = buySig ? 1 : (sellSig ? -1 : 0);
    if((InpUseStopReentry || g_entryOrderMode != EAQ_ORDER_MARKET) && (curSigDir != g_lastEntryDir))
    {{
-      EAQ_CancelAllPending(_Symbol, InpMagicNumber);
+      int _nCanc = EAQ_CancelAllPending(_Symbol, InpMagicNumber);
+      if(_nCanc > 0 || g_reentryArmed)
+         PrintFormat("[EAQ_REENTRY] CANCELED on new bar (curSig=%d != lastDir=%d | deletedPending=%d | wasArmed=%d)",
+                     curSigDir, g_lastEntryDir, _nCanc, (int)g_reentryArmed);
       g_reentryArmed = false;
    }}
    ulong _pTk = 0; ENUM_ORDER_TYPE _pTp = ORDER_TYPE_BUY_STOP;
@@ -1683,6 +1833,41 @@ int                 g_lastEntryDir     = 0;
 double              g_lastEntryPrice   = 0.0;
 double              g_lastEntryTP      = 0.0;
 
+//+------------------------------------------------------------------+
+//| Helper: Current tick timestamp in ms (works in Tester AND Live!) |
+//+------------------------------------------------------------------+
+ulong EAQ_NowMs()
+{{
+   MqlTick tk;
+   if(SymbolInfoTick(_Symbol, tk) && tk.time_msc > 0)
+      return (ulong)tk.time_msc;
+   return (ulong)TimeCurrent() * 1000;
+}}
+
+//+------------------------------------------------------------------+
+//| Helper: Check if closing deal belongs to this EA (SL/TP safe!)   |
+//| MT5 server-side SL/TP deals often have DEAL_MAGIC == 0, so we    |
+//| verify the opening DEAL_ENTRY_IN of the same DEAL_POSITION_ID.   |
+//+------------------------------------------------------------------+
+bool EAQ_IsOurDeal(const ulong dealTicket, const long magic)
+{{
+   if(HistoryDealGetInteger(dealTicket, DEAL_MAGIC) == magic)
+      return true;
+   long posId = HistoryDealGetInteger(dealTicket, DEAL_POSITION_ID);
+   if(posId <= 0) return false;
+   if(!HistorySelectByPosition(posId)) return false;
+   int total = HistoryDealsTotal();
+   for(int i = 0; i < total; i++)
+   {{
+      ulong tk = HistoryDealGetTicket(i);
+      if(tk == 0) continue;
+      ENUM_DEAL_ENTRY en = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(tk, DEAL_ENTRY);
+      if((en == DEAL_ENTRY_IN || en == DEAL_ENTRY_INOUT) && HistoryDealGetInteger(tk, DEAL_MAGIC) == magic)
+         return true;
+   }}
+   return false;
+}}
+
 int OnInit()
 {{
 {chr(10).join(cond_inits) if cond_inits else "   // Condition string validation ready"}
@@ -1753,7 +1938,10 @@ void OnTick()
 
    if((InpUseStopReentry || g_entryOrderMode != EAQ_ORDER_MARKET) && (sigDir != g_lastEntryDir))
    {{
-      EAQ_CancelAllPending(_Symbol, InpMagicNumber);
+      int _nCanc = EAQ_CancelAllPending(_Symbol, InpMagicNumber);
+      if(_nCanc > 0 || g_reentryArmed)
+         PrintFormat("[EAQ_REENTRY] CANCELED on new bar (curSig=%d != lastDir=%d | deletedPending=%d | wasArmed=%d)",
+                     sigDir, g_lastEntryDir, _nCanc, (int)g_reentryArmed);
       g_reentryArmed = false;
    }}
    ulong _pTk = 0; ENUM_ORDER_TYPE _pTp = ORDER_TYPE_BUY_STOP;

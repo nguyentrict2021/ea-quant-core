@@ -205,10 +205,12 @@ def test_invariant_5_mq5_strict_audit(strat, params, expect_stop_re):
 
     # MQL5 declaration order invariant: all order-mode globals & helpers MUST appear BEFORE `int OnInit()`
     pos_oninit = code.index("int OnInit()")
-    for sym in ("ENUM_EAQ_ORDER_MODE g_entryOrderMode", "ENUM_EAQ_ORDER_MODE g_reentryOrderMode", "EAQ_ParseOrderMode(", "EAQ_LogBrokerSpecs("):
+    for sym in ("ENUM_EAQ_ORDER_MODE g_entryOrderMode", "ENUM_EAQ_ORDER_MODE g_reentryOrderMode", "EAQ_ParseOrderMode(", "EAQ_LogBrokerSpecs(", "ulong EAQ_NowMs()", "bool EAQ_IsOurDeal("):
         pos_sym = code.index(sym)
         assert pos_sym < pos_oninit, f"MQL5 declaration-order bug: `{sym}` at {pos_sym} is AFTER `int OnInit()` at {pos_oninit}!"
     assert code.count("ENUM_EAQ_ORDER_MODE g_entryOrderMode") == 1
+    assert "GetTickCount64()" not in code, "Do NOT use GetTickCount64() in MT5 Tester; use EAQ_NowMs()!"
+    assert "EAQ_IsOurDeal(" in code and "[EAQ_REENTRY] ARMED" in code and "[EAQ_REENTRY] PLACED" in code and "[EAQ_REENTRY] FAILED" in code
 
     expected_flag = "InpUseStopReentry   = true;" if expect_stop_re else "InpUseStopReentry   = false;"
     assert expected_flag in code
