@@ -149,7 +149,7 @@ void ManageOpenPosition(bool isNewBar)
          if(!EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin) || EAQ_IsFridayCutoff(InpFriCloseMin))
          {{
             g_reentryArmed = false;
-            trade.CancelAllPending(_Symbol, InpMagicNumber);
+            EAQ_CancelAllPending(_Symbol, InpMagicNumber);
             return;
          }}
          ulong pTk = 0; ENUM_ORDER_TYPE pType = ORDER_TYPE_BUY_STOP;
@@ -193,7 +193,7 @@ void ManageOpenPosition(bool isNewBar)
    if(EAQ_IsFridayCutoff(InpFriCloseMin))
    {{
       trade.PositionClose(ticket);
-      trade.CancelAllPending(_Symbol, InpMagicNumber);
+      EAQ_CancelAllPending(_Symbol, InpMagicNumber);
       g_reentryArmed = false;
       return;
    }}
@@ -350,26 +350,14 @@ input int           InpDebugPadBars    = 1;      // Debug +/- Pad Bars"""
 
 def _render_common_live_and_tg_block(ea_name: str, variant: str, tf_str: str) -> str:
     ea_lbl = f"{ea_name} {variant}"
-    return f"""//--- MT5 Order Mode & Stop Re-Entry State Globals
-ENUM_EAQ_ORDER_MODE g_entryOrderMode   = EAQ_ORDER_MARKET;
-ENUM_EAQ_ORDER_MODE g_reentryOrderMode = EAQ_ORDER_STOP;
-bool                g_reentryArmed     = false;
-int                 g_reentryDir       = 0;
-double              g_reentryPrice     = 0.0;
-double              g_reentryTP        = 0.0;
-ulong               g_reentryReadyMs   = 0;
-int                 g_lastEntryDir     = 0;
-double              g_lastEntryPrice   = 0.0;
-double              g_lastEntryTP      = 0.0;
-
-//+------------------------------------------------------------------+
+    return f"""//+------------------------------------------------------------------+
 //| Unified MT5 Entry Executor (Market / BuyStop / SellStop / Limit) |
 //+------------------------------------------------------------------+
 bool EAQ_ExecuteEntry(const bool isBuy, const double slDist, const double tpRR, const string cmt)
 {{
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   double stopDist = CEAQTrade::GetStopLevelDist(_Symbol, InpMinStopLevelPts);
+   double stopDist = EAQ_GetStopLevelDist(_Symbol, InpMinStopLevelPts);
    double effSLDist = InpUseStopReentry ? InpSLTightUSD : slDist;
    if(effSLDist < stopDist)
    {{
@@ -531,7 +519,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
       else if(reason == DEAL_REASON_TP)
       {{
          g_reentryArmed = false;
-         trade.CancelAllPending(_Symbol, InpMagicNumber);
+         EAQ_CancelAllPending(_Symbol, InpMagicNumber);
       }}
    }}
 
@@ -618,6 +606,89 @@ int       g_adxMode    = EAQ_COND_OFF;
 datetime  g_lastBarTime = 0;
 double    g_virtSL       = 0.0;
 double    g_initRiskDist = 0.0;
+
+//--- Backward-compatible MT5 Order Mode & StopLevel helpers (compiles on BOTH old & new RiskGuard.mqh)
+#ifndef EAQ_RISKGUARD_V2_PENDING
+enum ENUM_EAQ_ORDER_MODE
+{{
+   EAQ_ORDER_MARKET = 0,
+   EAQ_ORDER_STOP   = 1,
+   EAQ_ORDER_LIMIT  = 2
+}};
+ENUM_EAQ_ORDER_MODE EAQ_ParseOrderMode(const string raw)
+{{
+   string s = raw;
+   int barPos = StringFind(s, "||");
+   if(barPos >= 0) s = StringSubstr(s, 0, barPos);
+   StringTrimLeft(s); StringTrimRight(s); StringToUpper(s);
+   if(s == "STOP"  || s == "BUY_STOP"  || s == "SELL_STOP"  || s == "1") return EAQ_ORDER_STOP;
+   if(s == "LIMIT" || s == "BUY_LIMIT" || s == "SELL_LIMIT" || s == "2") return EAQ_ORDER_LIMIT;
+   return EAQ_ORDER_MARKET;
+}}
+bool EAQ_HasPendingOrder(const string sym, const long magic, ulong &outTicket, ENUM_ORDER_TYPE &outType)
+{{
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {{
+      ulong tk = OrderGetTicket(i);
+      if(tk == 0) continue;
+      if(OrderGetString(ORDER_SYMBOL) != sym) continue;
+      if(magic >= 0 && OrderGetInteger(ORDER_MAGIC) != magic) continue;
+      outTicket = tk;
+      outType   = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+      return true;
+   }}
+   return false;
+}}
+void EAQ_LogBrokerSpecs(const string sym)
+{{
+   PrintFormat("[EAQ BROKER SPECS] %s | StopLevel=%d pts | FreezeLevel=%d pts | SwapLong=%.2f | SwapShort=%.2f | Swap3Day=%d | ContractSize=%.1f",
+               sym,
+               (int)SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL),
+               (int)SymbolInfoInteger(sym, SYMBOL_TRADE_FREEZE_LEVEL),
+               SymbolInfoDouble(sym, SYMBOL_SWAP_LONG),
+               SymbolInfoDouble(sym, SYMBOL_SWAP_SHORT),
+               (int)SymbolInfoInteger(sym, SYMBOL_SWAP_ROLLOVER3DAYS),
+               SymbolInfoDouble(sym, SYMBOL_TRADE_CONTRACT_SIZE));
+}}
+#endif
+
+double EAQ_GetStopLevelDist(const string sym, const double extraStopPts = 0.0)
+{{
+   double pt = SymbolInfoDouble(sym, SYMBOL_POINT);
+   if(pt <= 0.0) pt = _Point;
+   double bStop   = (double)SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL);
+   double bFreeze = (double)SymbolInfoInteger(sym, SYMBOL_TRADE_FREEZE_LEVEL);
+   return MathMax(MathMax(bStop, bFreeze), extraStopPts) * pt;
+}}
+
+int EAQ_CancelAllPending(const string sym, const long magic)
+{{
+   if(!EAQ_IsMarketTradeAllowed(sym, InpSessionStartMin, InpSessionEndMin))
+      return 0;
+   int deleted = 0;
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {{
+      ulong tk = OrderGetTicket(i);
+      if(tk == 0) continue;
+      if(OrderGetString(ORDER_SYMBOL) != sym) continue;
+      if(magic >= 0 && OrderGetInteger(ORDER_MAGIC) != magic) continue;
+      if(trade.OrderDelete(tk))
+         deleted++;
+   }}
+   return deleted;
+}}
+
+//--- MT5 Order Mode & Stop Re-Entry State Globals (MUST be declared BEFORE OnInit)
+ENUM_EAQ_ORDER_MODE g_entryOrderMode   = EAQ_ORDER_MARKET;
+ENUM_EAQ_ORDER_MODE g_reentryOrderMode = EAQ_ORDER_STOP;
+bool                g_reentryArmed     = false;
+int                 g_reentryDir       = 0;
+double              g_reentryPrice     = 0.0;
+double              g_reentryTP        = 0.0;
+ulong               g_reentryReadyMs   = 0;
+int                 g_lastEntryDir     = 0;
+double              g_lastEntryPrice   = 0.0;
+double              g_lastEntryTP      = 0.0;
 
 //+------------------------------------------------------------------+
 int OnInit()
@@ -789,7 +860,7 @@ void OnTick()
    int curSigDir = buySig ? 1 : (sellSig ? -1 : 0);
    if((InpUseStopReentry || g_entryOrderMode != EAQ_ORDER_MARKET) && (curSigDir != g_lastEntryDir))
    {{
-      trade.CancelAllPending(_Symbol, InpMagicNumber);
+      EAQ_CancelAllPending(_Symbol, InpMagicNumber);
       g_reentryArmed = false;
    }}
    ulong _pTk = 0; ENUM_ORDER_TYPE _pTp = ORDER_TYPE_BUY_STOP;
@@ -868,6 +939,89 @@ int       g_trBuy = 0, g_trSell = 0, g_vwBuy = 0, g_vwSell = 0, g_emBuy = 0, g_e
 datetime  g_lastBarTime = 0;
 double    g_virtSL       = 0.0;
 double    g_initRiskDist = 0.0;
+
+//--- Backward-compatible MT5 Order Mode & StopLevel helpers (compiles on BOTH old & new RiskGuard.mqh)
+#ifndef EAQ_RISKGUARD_V2_PENDING
+enum ENUM_EAQ_ORDER_MODE
+{{
+   EAQ_ORDER_MARKET = 0,
+   EAQ_ORDER_STOP   = 1,
+   EAQ_ORDER_LIMIT  = 2
+}};
+ENUM_EAQ_ORDER_MODE EAQ_ParseOrderMode(const string raw)
+{{
+   string s = raw;
+   int barPos = StringFind(s, "||");
+   if(barPos >= 0) s = StringSubstr(s, 0, barPos);
+   StringTrimLeft(s); StringTrimRight(s); StringToUpper(s);
+   if(s == "STOP"  || s == "BUY_STOP"  || s == "SELL_STOP"  || s == "1") return EAQ_ORDER_STOP;
+   if(s == "LIMIT" || s == "BUY_LIMIT" || s == "SELL_LIMIT" || s == "2") return EAQ_ORDER_LIMIT;
+   return EAQ_ORDER_MARKET;
+}}
+bool EAQ_HasPendingOrder(const string sym, const long magic, ulong &outTicket, ENUM_ORDER_TYPE &outType)
+{{
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {{
+      ulong tk = OrderGetTicket(i);
+      if(tk == 0) continue;
+      if(OrderGetString(ORDER_SYMBOL) != sym) continue;
+      if(magic >= 0 && OrderGetInteger(ORDER_MAGIC) != magic) continue;
+      outTicket = tk;
+      outType   = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+      return true;
+   }}
+   return false;
+}}
+void EAQ_LogBrokerSpecs(const string sym)
+{{
+   PrintFormat("[EAQ BROKER SPECS] %s | StopLevel=%d pts | FreezeLevel=%d pts | SwapLong=%.2f | SwapShort=%.2f | Swap3Day=%d | ContractSize=%.1f",
+               sym,
+               (int)SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL),
+               (int)SymbolInfoInteger(sym, SYMBOL_TRADE_FREEZE_LEVEL),
+               SymbolInfoDouble(sym, SYMBOL_SWAP_LONG),
+               SymbolInfoDouble(sym, SYMBOL_SWAP_SHORT),
+               (int)SymbolInfoInteger(sym, SYMBOL_SWAP_ROLLOVER3DAYS),
+               SymbolInfoDouble(sym, SYMBOL_TRADE_CONTRACT_SIZE));
+}}
+#endif
+
+double EAQ_GetStopLevelDist(const string sym, const double extraStopPts = 0.0)
+{{
+   double pt = SymbolInfoDouble(sym, SYMBOL_POINT);
+   if(pt <= 0.0) pt = _Point;
+   double bStop   = (double)SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL);
+   double bFreeze = (double)SymbolInfoInteger(sym, SYMBOL_TRADE_FREEZE_LEVEL);
+   return MathMax(MathMax(bStop, bFreeze), extraStopPts) * pt;
+}}
+
+int EAQ_CancelAllPending(const string sym, const long magic)
+{{
+   if(!EAQ_IsMarketTradeAllowed(sym, InpSessionStartMin, InpSessionEndMin))
+      return 0;
+   int deleted = 0;
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {{
+      ulong tk = OrderGetTicket(i);
+      if(tk == 0) continue;
+      if(OrderGetString(ORDER_SYMBOL) != sym) continue;
+      if(magic >= 0 && OrderGetInteger(ORDER_MAGIC) != magic) continue;
+      if(trade.OrderDelete(tk))
+         deleted++;
+   }}
+   return deleted;
+}}
+
+//--- MT5 Order Mode & Stop Re-Entry State Globals (MUST be declared BEFORE OnInit)
+ENUM_EAQ_ORDER_MODE g_entryOrderMode   = EAQ_ORDER_MARKET;
+ENUM_EAQ_ORDER_MODE g_reentryOrderMode = EAQ_ORDER_STOP;
+bool                g_reentryArmed     = false;
+int                 g_reentryDir       = 0;
+double              g_reentryPrice     = 0.0;
+double              g_reentryTP        = 0.0;
+ulong               g_reentryReadyMs   = 0;
+int                 g_lastEntryDir     = 0;
+double              g_lastEntryPrice   = 0.0;
+double              g_lastEntryTP      = 0.0;
 
 //+------------------------------------------------------------------+
 int OnInit()
@@ -1029,7 +1183,7 @@ void OnTick()
    int curSigDir = buySig ? 1 : (sellSig ? -1 : 0);
    if((InpUseStopReentry || g_entryOrderMode != EAQ_ORDER_MARKET) && (curSigDir != g_lastEntryDir))
    {{
-      trade.CancelAllPending(_Symbol, InpMagicNumber);
+      EAQ_CancelAllPending(_Symbol, InpMagicNumber);
       g_reentryArmed = false;
    }}
    ulong _pTk = 0; ENUM_ORDER_TYPE _pTp = ORDER_TYPE_BUY_STOP;
@@ -1107,6 +1261,89 @@ int       g_stB = 0, g_stS = 0, g_vwB = 0, g_vwS = 0, g_emB = 0, g_emS = 0;
 datetime  g_lastBarTime = 0;
 double    g_virtSL       = 0.0;
 double    g_initRiskDist = 0.0;
+
+//--- Backward-compatible MT5 Order Mode & StopLevel helpers (compiles on BOTH old & new RiskGuard.mqh)
+#ifndef EAQ_RISKGUARD_V2_PENDING
+enum ENUM_EAQ_ORDER_MODE
+{{
+   EAQ_ORDER_MARKET = 0,
+   EAQ_ORDER_STOP   = 1,
+   EAQ_ORDER_LIMIT  = 2
+}};
+ENUM_EAQ_ORDER_MODE EAQ_ParseOrderMode(const string raw)
+{{
+   string s = raw;
+   int barPos = StringFind(s, "||");
+   if(barPos >= 0) s = StringSubstr(s, 0, barPos);
+   StringTrimLeft(s); StringTrimRight(s); StringToUpper(s);
+   if(s == "STOP"  || s == "BUY_STOP"  || s == "SELL_STOP"  || s == "1") return EAQ_ORDER_STOP;
+   if(s == "LIMIT" || s == "BUY_LIMIT" || s == "SELL_LIMIT" || s == "2") return EAQ_ORDER_LIMIT;
+   return EAQ_ORDER_MARKET;
+}}
+bool EAQ_HasPendingOrder(const string sym, const long magic, ulong &outTicket, ENUM_ORDER_TYPE &outType)
+{{
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {{
+      ulong tk = OrderGetTicket(i);
+      if(tk == 0) continue;
+      if(OrderGetString(ORDER_SYMBOL) != sym) continue;
+      if(magic >= 0 && OrderGetInteger(ORDER_MAGIC) != magic) continue;
+      outTicket = tk;
+      outType   = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+      return true;
+   }}
+   return false;
+}}
+void EAQ_LogBrokerSpecs(const string sym)
+{{
+   PrintFormat("[EAQ BROKER SPECS] %s | StopLevel=%d pts | FreezeLevel=%d pts | SwapLong=%.2f | SwapShort=%.2f | Swap3Day=%d | ContractSize=%.1f",
+               sym,
+               (int)SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL),
+               (int)SymbolInfoInteger(sym, SYMBOL_TRADE_FREEZE_LEVEL),
+               SymbolInfoDouble(sym, SYMBOL_SWAP_LONG),
+               SymbolInfoDouble(sym, SYMBOL_SWAP_SHORT),
+               (int)SymbolInfoInteger(sym, SYMBOL_SWAP_ROLLOVER3DAYS),
+               SymbolInfoDouble(sym, SYMBOL_TRADE_CONTRACT_SIZE));
+}}
+#endif
+
+double EAQ_GetStopLevelDist(const string sym, const double extraStopPts = 0.0)
+{{
+   double pt = SymbolInfoDouble(sym, SYMBOL_POINT);
+   if(pt <= 0.0) pt = _Point;
+   double bStop   = (double)SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL);
+   double bFreeze = (double)SymbolInfoInteger(sym, SYMBOL_TRADE_FREEZE_LEVEL);
+   return MathMax(MathMax(bStop, bFreeze), extraStopPts) * pt;
+}}
+
+int EAQ_CancelAllPending(const string sym, const long magic)
+{{
+   if(!EAQ_IsMarketTradeAllowed(sym, InpSessionStartMin, InpSessionEndMin))
+      return 0;
+   int deleted = 0;
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {{
+      ulong tk = OrderGetTicket(i);
+      if(tk == 0) continue;
+      if(OrderGetString(ORDER_SYMBOL) != sym) continue;
+      if(magic >= 0 && OrderGetInteger(ORDER_MAGIC) != magic) continue;
+      if(trade.OrderDelete(tk))
+         deleted++;
+   }}
+   return deleted;
+}}
+
+//--- MT5 Order Mode & Stop Re-Entry State Globals (MUST be declared BEFORE OnInit)
+ENUM_EAQ_ORDER_MODE g_entryOrderMode   = EAQ_ORDER_MARKET;
+ENUM_EAQ_ORDER_MODE g_reentryOrderMode = EAQ_ORDER_STOP;
+bool                g_reentryArmed     = false;
+int                 g_reentryDir       = 0;
+double              g_reentryPrice     = 0.0;
+double              g_reentryTP        = 0.0;
+ulong               g_reentryReadyMs   = 0;
+int                 g_lastEntryDir     = 0;
+double              g_lastEntryPrice   = 0.0;
+double              g_lastEntryTP      = 0.0;
 
 int OnInit()
 {{
@@ -1258,7 +1495,7 @@ void OnTick()
    int curSigDir = buySig ? 1 : (sellSig ? -1 : 0);
    if((InpUseStopReentry || g_entryOrderMode != EAQ_ORDER_MARKET) && (curSigDir != g_lastEntryDir))
    {{
-      trade.CancelAllPending(_Symbol, InpMagicNumber);
+      EAQ_CancelAllPending(_Symbol, InpMagicNumber);
       g_reentryArmed = false;
    }}
    ulong _pTk = 0; ENUM_ORDER_TYPE _pTp = ORDER_TYPE_BUY_STOP;
@@ -1363,6 +1600,89 @@ datetime  g_lastBarTime = 0;
 double    g_virtSL       = 0.0;
 double    g_initRiskDist = 0.0;
 
+//--- Backward-compatible MT5 Order Mode & StopLevel helpers (compiles on BOTH old & new RiskGuard.mqh)
+#ifndef EAQ_RISKGUARD_V2_PENDING
+enum ENUM_EAQ_ORDER_MODE
+{{
+   EAQ_ORDER_MARKET = 0,
+   EAQ_ORDER_STOP   = 1,
+   EAQ_ORDER_LIMIT  = 2
+}};
+ENUM_EAQ_ORDER_MODE EAQ_ParseOrderMode(const string raw)
+{{
+   string s = raw;
+   int barPos = StringFind(s, "||");
+   if(barPos >= 0) s = StringSubstr(s, 0, barPos);
+   StringTrimLeft(s); StringTrimRight(s); StringToUpper(s);
+   if(s == "STOP"  || s == "BUY_STOP"  || s == "SELL_STOP"  || s == "1") return EAQ_ORDER_STOP;
+   if(s == "LIMIT" || s == "BUY_LIMIT" || s == "SELL_LIMIT" || s == "2") return EAQ_ORDER_LIMIT;
+   return EAQ_ORDER_MARKET;
+}}
+bool EAQ_HasPendingOrder(const string sym, const long magic, ulong &outTicket, ENUM_ORDER_TYPE &outType)
+{{
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {{
+      ulong tk = OrderGetTicket(i);
+      if(tk == 0) continue;
+      if(OrderGetString(ORDER_SYMBOL) != sym) continue;
+      if(magic >= 0 && OrderGetInteger(ORDER_MAGIC) != magic) continue;
+      outTicket = tk;
+      outType   = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+      return true;
+   }}
+   return false;
+}}
+void EAQ_LogBrokerSpecs(const string sym)
+{{
+   PrintFormat("[EAQ BROKER SPECS] %s | StopLevel=%d pts | FreezeLevel=%d pts | SwapLong=%.2f | SwapShort=%.2f | Swap3Day=%d | ContractSize=%.1f",
+               sym,
+               (int)SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL),
+               (int)SymbolInfoInteger(sym, SYMBOL_TRADE_FREEZE_LEVEL),
+               SymbolInfoDouble(sym, SYMBOL_SWAP_LONG),
+               SymbolInfoDouble(sym, SYMBOL_SWAP_SHORT),
+               (int)SymbolInfoInteger(sym, SYMBOL_SWAP_ROLLOVER3DAYS),
+               SymbolInfoDouble(sym, SYMBOL_TRADE_CONTRACT_SIZE));
+}}
+#endif
+
+double EAQ_GetStopLevelDist(const string sym, const double extraStopPts = 0.0)
+{{
+   double pt = SymbolInfoDouble(sym, SYMBOL_POINT);
+   if(pt <= 0.0) pt = _Point;
+   double bStop   = (double)SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL);
+   double bFreeze = (double)SymbolInfoInteger(sym, SYMBOL_TRADE_FREEZE_LEVEL);
+   return MathMax(MathMax(bStop, bFreeze), extraStopPts) * pt;
+}}
+
+int EAQ_CancelAllPending(const string sym, const long magic)
+{{
+   if(!EAQ_IsMarketTradeAllowed(sym, InpSessionStartMin, InpSessionEndMin))
+      return 0;
+   int deleted = 0;
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {{
+      ulong tk = OrderGetTicket(i);
+      if(tk == 0) continue;
+      if(OrderGetString(ORDER_SYMBOL) != sym) continue;
+      if(magic >= 0 && OrderGetInteger(ORDER_MAGIC) != magic) continue;
+      if(trade.OrderDelete(tk))
+         deleted++;
+   }}
+   return deleted;
+}}
+
+//--- MT5 Order Mode & Stop Re-Entry State Globals (MUST be declared BEFORE OnInit)
+ENUM_EAQ_ORDER_MODE g_entryOrderMode   = EAQ_ORDER_MARKET;
+ENUM_EAQ_ORDER_MODE g_reentryOrderMode = EAQ_ORDER_STOP;
+bool                g_reentryArmed     = false;
+int                 g_reentryDir       = 0;
+double              g_reentryPrice     = 0.0;
+double              g_reentryTP        = 0.0;
+ulong               g_reentryReadyMs   = 0;
+int                 g_lastEntryDir     = 0;
+double              g_lastEntryPrice   = 0.0;
+double              g_lastEntryTP      = 0.0;
+
 int OnInit()
 {{
 {chr(10).join(cond_inits) if cond_inits else "   // Condition string validation ready"}
@@ -1433,7 +1753,7 @@ void OnTick()
 
    if((InpUseStopReentry || g_entryOrderMode != EAQ_ORDER_MARKET) && (sigDir != g_lastEntryDir))
    {{
-      trade.CancelAllPending(_Symbol, InpMagicNumber);
+      EAQ_CancelAllPending(_Symbol, InpMagicNumber);
       g_reentryArmed = false;
    }}
    ulong _pTk = 0; ENUM_ORDER_TYPE _pTp = ORDER_TYPE_BUY_STOP;

@@ -200,7 +200,16 @@ def test_invariant_5_mq5_strict_audit(strat, params, expect_stop_re):
     )
     code = out["code"]
     assert "EAQ_ExecuteEntry" in code
-    assert all(k in code for k in ("BuyStop", "SellStop", "BuyLimit", "SellLimit", "GetStopLevelDist"))
+    assert all(k in code for k in ("BuyStop", "SellStop", "BuyLimit", "SellLimit", "EAQ_GetStopLevelDist", "EAQ_CancelAllPending"))
+    assert "#ifndef EAQ_RISKGUARD_V2_PENDING" in code
+
+    # MQL5 declaration order invariant: all order-mode globals & helpers MUST appear BEFORE `int OnInit()`
+    pos_oninit = code.index("int OnInit()")
+    for sym in ("ENUM_EAQ_ORDER_MODE g_entryOrderMode", "ENUM_EAQ_ORDER_MODE g_reentryOrderMode", "EAQ_ParseOrderMode(", "EAQ_LogBrokerSpecs("):
+        pos_sym = code.index(sym)
+        assert pos_sym < pos_oninit, f"MQL5 declaration-order bug: `{sym}` at {pos_sym} is AFTER `int OnInit()` at {pos_oninit}!"
+    assert code.count("ENUM_EAQ_ORDER_MODE g_entryOrderMode") == 1
+
     expected_flag = "InpUseStopReentry   = true;" if expect_stop_re else "InpUseStopReentry   = false;"
     assert expected_flag in code
 
