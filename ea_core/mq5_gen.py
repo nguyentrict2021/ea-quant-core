@@ -142,6 +142,44 @@ void ManageOpenPosition(bool isNewBar)
       g_virtSL       = 0.0;
       g_initRiskDist = 0.0;
       EAQ_DrawVirtSLLine("EAQ_OV_", 0.0, false);
+
+      // Process armed Stop/Limit Re-Entry after SL hit (1:1 Colab parity)
+      if(InpUseStopReentry && g_reentryArmed)
+      {{
+         if(!EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin) || EAQ_IsFridayCutoff(InpFriCloseMin))
+         {{
+            g_reentryArmed = false;
+            trade.CancelAllPending(_Symbol, InpMagicNumber);
+            return;
+         }}
+         ulong pTk = 0; ENUM_ORDER_TYPE pType = ORDER_TYPE_BUY_STOP;
+         if(EAQ_HasPendingOrder(_Symbol, InpMagicNumber, pTk, pType))
+         {{
+            g_reentryArmed = false;
+            return;
+         }}
+         if(GetTickCount64() >= g_reentryReadyMs)
+         {{
+            double todayPnL = EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber);
+            if(InpMaxDailyLoss <= 0.0 || todayPnL > -InpMaxDailyLoss)
+            {{
+               double pPrc = NormalizeDouble(g_reentryPrice, _Digits);
+               double pSL  = NormalizeDouble((g_reentryDir == 1) ? (pPrc - InpSLTightUSD) : (pPrc + InpSLTightUSD), _Digits);
+               double pTP  = NormalizeDouble(g_reentryTP, _Digits);
+               if(g_reentryOrderMode == EAQ_ORDER_LIMIT)
+               {{
+                  if(g_reentryDir == 1) trade.BuyLimit(InpFixedLot, pPrc, _Symbol, pSL, pTP, ORDER_TIME_GTC, 0, "EAQ_ReEntry_LIMIT");
+                  else                  trade.SellLimit(InpFixedLot, pPrc, _Symbol, pSL, pTP, ORDER_TIME_GTC, 0, "EAQ_ReEntry_LIMIT");
+               }}
+               else
+               {{
+                  if(g_reentryDir == 1) trade.BuyStop(InpFixedLot, pPrc, _Symbol, pSL, pTP, ORDER_TIME_GTC, 0, "EAQ_ReEntry_STOP");
+                  else                  trade.SellStop(InpFixedLot, pPrc, _Symbol, pSL, pTP, ORDER_TIME_GTC, 0, "EAQ_ReEntry_STOP");
+               }}
+            }}
+            g_reentryArmed = false;
+         }}
+      }}
       return;
    }}
 
@@ -155,11 +193,13 @@ void ManageOpenPosition(bool isNewBar)
    if(EAQ_IsFridayCutoff(InpFriCloseMin))
    {{
       trade.PositionClose(ticket);
+      trade.CancelAllPending(_Symbol, InpMagicNumber);
+      g_reentryArmed = false;
       return;
    }}
 
-   // 2. Soft Virtual SL on Bar Close (ONLY inside isNewBar!)
-   if(InpSLOnBarClose && isNewBar && g_virtSL > 0.0)
+   // 2. Soft Virtual SL on Bar Close (ONLY inside isNewBar! Disabled when InpUseStopReentry=true)
+   if(InpSLOnBarClose && !InpUseStopReentry && isNewBar && g_virtSL > 0.0)
    {{
       if(EAQ_CheckBarCloseVirtSL(trade, _Symbol, {tf_enum}, InpMagicNumber, g_virtSL, InpSessionStartMin, InpSessionEndMin))
       {{
@@ -245,6 +285,20 @@ def _render_common_risk_inputs(params: Dict[str, Any], magic_default: int = 2026
     magic         = int(_pget(params, ("InpMagicNumber", "MAGIC"), magic_default))
     slippage      = int(_pget(params, ("InpSlippagePoints", "SLIPPAGE"), 30))
 
+    # Full MT5 Order Execution Modes, Stop Re-Entry, StopLevel, Commission & Swap
+    sl_tight_raw  = _pget(params, ("InpSLTightUSD", "SL_TIGHT_USD", "sl_tight_usd"), None)
+    use_stop_re   = bool(_pget(params, ("InpUseStopReentry", "USE_STOP_REENTRY", "use_stop_reentry"), False)) or (sl_tight_raw is not None and float(sl_tight_raw) > 0.0)
+    sl_tight_usd  = float(sl_tight_raw) if sl_tight_raw is not None else 1.0
+    reentry_dist  = float(_pget(params, ("InpReentryDist", "REENTRY_DIST", "reentry_dist"), 1.0))
+    reentry_delay = int(_pget(params, ("InpReentryDelayMs", "REENTRY_DELAY_MS", "reentry_delay_ms"), 1000))
+    entry_mode    = str(_pget(params, ("InpEntryOrderMode", "ENTRY_ORDER_MODE", "entry_mode"), "MARKET")).upper()
+    entry_offset  = float(_pget(params, ("InpEntryOffsetUSD", "ENTRY_OFFSET_USD", "entry_offset_usd"), 0.0))
+    reentry_mode  = str(_pget(params, ("InpReentryOrderMode", "REENTRY_ORDER_MODE", "reentry_mode"), "STOP")).upper()
+    stop_lvl_pts  = float(_pget(params, ("InpMinStopLevelPts", "STOP_LEVEL_PTS", "stop_level_pts"), 0.0))
+    comm_usd      = float(_pget(params, ("InpCommissionUSD", "COMMISSION_USD", "commission_usd"), 0.0))
+    swap_long     = float(_pget(params, ("InpSwapLongPerLot", "SWAP_LONG", "swap_long_per_lot"), 0.0))
+    swap_short    = float(_pget(params, ("InpSwapShortPerLot", "SWAP_SHORT", "swap_short_per_lot"), 0.0))
+
     return f"""//--- Break-Even, Trailing & Risk Management (1:1 Colab Parity)
 input double        InpBETriggerR      = {be_trig:.2f};    // BE Trigger (R, 0=Off)
 input double        InpBEOffsetPips    = {be_off:.2f};    // BE Offset (pips)
@@ -263,6 +317,19 @@ input bool          InpSLOnBarClose    = {_mql_bool(sl_bar_close)};   // Soft Vi
 input double        InpPipSize         = {pip_size:.4g};    // Pip Size (XAUUSD = 0.1)
 input long          InpMagicNumber     = {magic}; // Magic Number
 input int           InpSlippagePoints  = {slippage};     // Max Deviation (points)
+
+//--- MT5 Order Modes (MARKET/STOP/LIMIT), Stop Re-Entry, StopLevel & Cost Specs
+input string        InpEntryOrderMode   = "{entry_mode}";  // Entry Mode: MARKET, STOP, LIMIT
+input double        InpEntryOffsetUSD   = {entry_offset:.2f};    // Pending Entry Offset ($ price, STOP/LIMIT)
+input bool          InpUseStopReentry   = {_mql_bool(use_stop_re)};  // Enable Tight SL + Pending Re-Entry
+input string        InpReentryOrderMode = "{reentry_mode}";    // Re-Entry Mode: STOP (Buy/SellStop) or LIMIT
+input double        InpSLTightUSD       = {sl_tight_usd:.2f};    // Tight Broker SL ($ price, StopReentry)
+input double        InpReentryDist      = {reentry_dist:.2f};    // Re-Entry Price Distance ($ price)
+input int           InpReentryDelayMs   = {reentry_delay};   // Re-Entry Delay after SL (ms)
+input double        InpMinStopLevelPts  = {stop_lvl_pts:.1f};    // Extra StopLevel Buffer (points)
+input double        InpCommissionUSD    = {comm_usd:.3f};   // Ref Commission/Trade ($, Parity Log)
+input double        InpSwapLongPerLot   = {swap_long:.2f};    // Ref Swap Long/Lot/Day (Parity Log)
+input double        InpSwapShortPerLot  = {swap_short:.2f};    // Ref Swap Short/Lot/Day (Parity Log)
 
 //--- Visual Dashboard & On-Chart Indicators (Live / Visual Tester)
 input bool          InpShowDashboard   = true;   // Show On-Chart Pro Dashboard
@@ -283,7 +350,90 @@ input int           InpDebugPadBars    = 1;      // Debug +/- Pad Bars"""
 
 def _render_common_live_and_tg_block(ea_name: str, variant: str, tf_str: str) -> str:
     ea_lbl = f"{ea_name} {variant}"
-    return f"""//+------------------------------------------------------------------+
+    return f"""//--- MT5 Order Mode & Stop Re-Entry State Globals
+ENUM_EAQ_ORDER_MODE g_entryOrderMode   = EAQ_ORDER_MARKET;
+ENUM_EAQ_ORDER_MODE g_reentryOrderMode = EAQ_ORDER_STOP;
+bool                g_reentryArmed     = false;
+int                 g_reentryDir       = 0;
+double              g_reentryPrice     = 0.0;
+double              g_reentryTP        = 0.0;
+ulong               g_reentryReadyMs   = 0;
+int                 g_lastEntryDir     = 0;
+double              g_lastEntryPrice   = 0.0;
+double              g_lastEntryTP      = 0.0;
+
+//+------------------------------------------------------------------+
+//| Unified MT5 Entry Executor (Market / BuyStop / SellStop / Limit) |
+//+------------------------------------------------------------------+
+bool EAQ_ExecuteEntry(const bool isBuy, const double slDist, const double tpRR, const string cmt)
+{{
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double stopDist = CEAQTrade::GetStopLevelDist(_Symbol, InpMinStopLevelPts);
+   double effSLDist = InpUseStopReentry ? InpSLTightUSD : slDist;
+   if(effSLDist < stopDist)
+   {{
+      PrintFormat("[EAQ STOP_LEVEL] Entry skipped: SLDist=%.3f < StopLevel=%.3f", effSLDist, stopDist);
+      return false;
+   }}
+
+   double tpDist = slDist * tpRR;
+   bool ok = false;
+   double entry = isBuy ? ask : bid;
+   double virtSL = 0.0, hardSL = 0.0, tpPrc = 0.0;
+
+   if(g_entryOrderMode == EAQ_ORDER_MARKET)
+   {{
+      virtSL = NormalizeDouble(isBuy ? (entry - effSLDist) : (entry + effSLDist), _Digits);
+      hardSL = (InpSLOnBarClose && !InpUseStopReentry)
+               ? EAQ_CalcHardCapSL(_Symbol, isBuy, entry, InpFixedLot, InpMaxSLUSD)
+               : virtSL;
+      tpPrc  = NormalizeDouble(isBuy ? (entry + tpDist) : (entry - tpDist), _Digits);
+      ok = isBuy
+           ? trade.Buy(InpFixedLot, _Symbol, entry, hardSL, tpPrc, cmt)
+           : trade.Sell(InpFixedLot, _Symbol, entry, hardSL, tpPrc, cmt);
+   }}
+   else
+   {{
+      double off = (InpEntryOffsetUSD > 0.0) ? InpEntryOffsetUSD : stopDist;
+      if(g_entryOrderMode == EAQ_ORDER_STOP)
+         entry = NormalizeDouble(isBuy ? (ask + off) : (bid - off), _Digits);
+      else
+         entry = NormalizeDouble(isBuy ? (ask - off) : (bid + off), _Digits);
+
+      virtSL = NormalizeDouble(isBuy ? (entry - effSLDist) : (entry + effSLDist), _Digits);
+      hardSL = (InpSLOnBarClose && !InpUseStopReentry)
+               ? EAQ_CalcHardCapSL(_Symbol, isBuy, entry, InpFixedLot, InpMaxSLUSD)
+               : virtSL;
+      tpPrc  = NormalizeDouble(isBuy ? (entry + tpDist) : (entry - tpDist), _Digits);
+
+      if(g_entryOrderMode == EAQ_ORDER_STOP)
+         ok = isBuy
+              ? trade.BuyStop(InpFixedLot, entry, _Symbol, hardSL, tpPrc, ORDER_TIME_GTC, 0, cmt)
+              : trade.SellStop(InpFixedLot, entry, _Symbol, hardSL, tpPrc, ORDER_TIME_GTC, 0, cmt);
+      else
+         ok = isBuy
+              ? trade.BuyLimit(InpFixedLot, entry, _Symbol, hardSL, tpPrc, ORDER_TIME_GTC, 0, cmt)
+              : trade.SellLimit(InpFixedLot, entry, _Symbol, hardSL, tpPrc, ORDER_TIME_GTC, 0, cmt);
+   }}
+
+   if(ok)
+   {{
+      g_virtSL         = virtSL;
+      g_initRiskDist   = effSLDist;
+      g_lastEntryDir   = isBuy ? 1 : -1;
+      g_lastEntryPrice = entry;
+      g_lastEntryTP    = tpPrc;
+      if(InpTgOnOpen && g_tg.IsEnabled())
+         g_tg.SendEventAlert(isBuy ? "OPEN_BUY" : "OPEN_SELL", "{ea_lbl}", _Symbol, "{tf_str}", "LIVE",
+            StringFormat("%s (%s) %.2f lot @ %.2f | VirtSL: %.2f | HardSL: %.2f | TP: %.2f",
+                         isBuy ? "BUY" : "SELL", InpEntryOrderMode, InpFixedLot, entry, virtSL, hardSL, tpPrc),
+            EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber), InpMaxDailyLoss);
+   }}
+   return ok;
+}}
+
+//+------------------------------------------------------------------+
 //| Live 1s Timer Refresh (Clock + Bid/Ask + Bal/Eq/Flt always live) |
 //+------------------------------------------------------------------+
 void OnTimer()
@@ -343,11 +493,10 @@ void EAQ_CheckAndNotifyCondPass(
 }}
 
 //+------------------------------------------------------------------+
-//| Trade Close Auto-Detector -> Telegram + Chart Screenshot         |
+//| Trade Close Auto-Detector -> Stop Re-Entry Arm + Telegram Alert  |
 //+------------------------------------------------------------------+
 void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &request, const MqlTradeResult &result)
 {{
-   if(!InpTgOnClose || !g_tg.IsEnabled()) return;
    if(trans.type != TRADE_TRANSACTION_DEAL_ADD || trans.deal == 0) return;
    if(!HistoryDealSelect(trans.deal)) return;
    if(HistoryDealGetString(trans.deal, DEAL_SYMBOL) != _Symbol) return;
@@ -362,13 +511,37 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
    double price  = HistoryDealGetDouble(trans.deal, DEAL_PRICE);
    double vol    = HistoryDealGetDouble(trans.deal, DEAL_VOLUME);
    long   reason = HistoryDealGetInteger(trans.deal, DEAL_REASON);
-   string rsnStr = (reason == DEAL_REASON_TP) ? "TP" : ((reason == DEAL_REASON_SL) ? "SL" : "CLOSE");
 
+   // Arm Pending Stop/Limit Re-Entry after SL hit (1:1 Colab parity)
+   if(InpUseStopReentry && g_lastEntryDir != 0)
+   {{
+      if(reason == DEAL_REASON_SL)
+      {{
+         g_reentryArmed = true;
+         g_reentryDir   = g_lastEntryDir;
+         if(g_reentryOrderMode == EAQ_ORDER_LIMIT)
+            g_reentryPrice = price - g_lastEntryDir * InpReentryDist;
+         else
+            g_reentryPrice = (MathAbs(InpReentryDist - InpSLTightUSD) < 1e-6)
+                             ? g_lastEntryPrice
+                             : (price + g_lastEntryDir * InpReentryDist);
+         g_reentryTP      = g_lastEntryTP;
+         g_reentryReadyMs = GetTickCount64() + (ulong)MathMax(0, InpReentryDelayMs);
+      }}
+      else if(reason == DEAL_REASON_TP)
+      {{
+         g_reentryArmed = false;
+         trade.CancelAllPending(_Symbol, InpMagicNumber);
+      }}
+   }}
+
+   if(!InpTgOnClose || !g_tg.IsEnabled()) return;
+   string rsnStr = (reason == DEAL_REASON_TP) ? "TP" : ((reason == DEAL_REASON_SL) ? "SL" : "CLOSE");
    bool mktOK  = EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin);
    bool friCut = EAQ_IsFridayCutoff(InpFriCloseMin);
    string stStr = friCut ? "FRI_CUTOFF" : (mktOK ? "LIVE" : "WKND_PAUSE");
    double todayPnL = EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber);
-   string det = StringFormat("Closed %.2f lot @ %.2f | Reason: %s | Deal PnL: %+.2f USD", vol, price, rsnStr, pnl);
+   string det = StringFormat("Closed %.2f lot @ %.2f | Reason: %s | Deal PnL: %+.2f USD (incl. Swap/Comm)", vol, price, rsnStr, pnl);
    g_tg.SendEventAlert("CLOSE_" + rsnStr, "{ea_lbl}", _Symbol, "{tf_str}", stStr, det, todayPnL, InpMaxDailyLoss);
 }}"""
 
@@ -457,7 +630,10 @@ int OnInit()
 
    trade.SetExpertMagicNumber(InpMagicNumber);
    trade.SetDeviationInPoints(InpSlippagePoints);
-   trade.ConfigureGuard(InpMaxSLUSD, InpSLOnBarClose, {tf_enum}, InpSessionStartMin, InpSessionEndMin, InpFriCloseMin, 10, true);
+   g_entryOrderMode   = EAQ_ParseOrderMode(InpEntryOrderMode);
+   g_reentryOrderMode = EAQ_ParseOrderMode(InpReentryOrderMode);
+   EAQ_LogBrokerSpecs(_Symbol);
+   trade.ConfigureGuard(InpMaxSLUSD, (InpSLOnBarClose && !InpUseStopReentry), {tf_enum}, InpSessionStartMin, InpSessionEndMin, InpFriCloseMin, 10, true);
 
    hBB  = iBands(_Symbol, {tf_enum}, InpBBPeriod, 0, InpBBStd, PRICE_CLOSE);
    hADX = iADXWilder(_Symbol, {tf_enum}, InpADXPeriod);
@@ -609,40 +785,22 @@ void OnTick()
                   adxBuf[0], adxBuf[1], (int)adxAllOK, (int)buySig, (int)sellSig);
    }}
 
+   // Cancel stale pending order on new bar if signal turned off/flipped (1:1 Colab parity)
+   int curSigDir = buySig ? 1 : (sellSig ? -1 : 0);
+   if((InpUseStopReentry || g_entryOrderMode != EAQ_ORDER_MARKET) && (curSigDir != g_lastEntryDir))
+   {{
+      trade.CancelAllPending(_Symbol, InpMagicNumber);
+      g_reentryArmed = false;
+   }}
+   ulong _pTk = 0; ENUM_ORDER_TYPE _pTp = ORDER_TYPE_BUY_STOP;
+   if(EAQ_HasPendingOrder(_Symbol, InpMagicNumber, _pTk, _pTp)) return;
+
    if(!buySig && !sellSig) return;
 
    if(buySig)
-   {{
-      double entry  = ask;
-      double virtSL = NormalizeDouble(entry - slDist, _Digits);
-      double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, true, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
-      double tpPrc  = NormalizeDouble(entry + slDist * InpTPRR, _Digits);
-      if(trade.Buy(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
-      {{
-         g_virtSL       = virtSL;
-         g_initRiskDist = slDist;
-         if(InpTgOnOpen && g_tg.IsEnabled())
-            g_tg.SendEventAlert("OPEN_BUY", "{ea_name} {variant}", _Symbol, "{tf_str}", "LIVE",
-               StringFormat("BUY %.2f lot @ %.2f | VirtSL: %.2f | HardSL: %.2f | TP: %.2f", InpFixedLot, entry, virtSL, hardSL, tpPrc),
-               EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber), InpMaxDailyLoss);
-      }}
-   }}
+      EAQ_ExecuteEntry(true, slDist, InpTPRR, {_mql_str(variant)});
    else if(sellSig)
-   {{
-      double entry  = bid;
-      double virtSL = NormalizeDouble(entry + slDist, _Digits);
-      double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, false, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
-      double tpPrc  = NormalizeDouble(entry - slDist * InpTPRR, _Digits);
-      if(trade.Sell(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
-      {{
-         g_virtSL       = virtSL;
-         g_initRiskDist = slDist;
-         if(InpTgOnOpen && g_tg.IsEnabled())
-            g_tg.SendEventAlert("OPEN_SELL", "{ea_name} {variant}", _Symbol, "{tf_str}", "LIVE",
-               StringFormat("SELL %.2f lot @ %.2f | VirtSL: %.2f | HardSL: %.2f | TP: %.2f", InpFixedLot, entry, virtSL, hardSL, tpPrc),
-               EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber), InpMaxDailyLoss);
-      }}
-   }}
+      EAQ_ExecuteEntry(false, slDist, InpTPRR, {_mql_str(variant)});
 }}
 """
 
@@ -725,7 +883,10 @@ int OnInit()
 
    trade.SetExpertMagicNumber(InpMagicNumber);
    trade.SetDeviationInPoints(InpSlippagePoints);
-   trade.ConfigureGuard(InpMaxSLUSD, InpSLOnBarClose, {tf_enum}, InpSessionStartMin, InpSessionEndMin, InpFriCloseMin, 10, true);
+   g_entryOrderMode   = EAQ_ParseOrderMode(InpEntryOrderMode);
+   g_reentryOrderMode = EAQ_ParseOrderMode(InpReentryOrderMode);
+   EAQ_LogBrokerSpecs(_Symbol);
+   trade.ConfigureGuard(InpMaxSLUSD, (InpSLOnBarClose && !InpUseStopReentry), {tf_enum}, InpSessionStartMin, InpSessionEndMin, InpFriCloseMin, 10, true);
 
    hEMA = iMA(_Symbol, {tf_enum}, InpEMAPeriod, 0, MODE_EMA, PRICE_CLOSE);
    hATR = iATR(_Symbol, {tf_enum}, InpATRPeriod);
@@ -865,6 +1026,15 @@ void OnTick()
                   c1, vwap1, emaBuf[0], vol1, volMa, (int)volOK, (int)buySig, (int)sellSig);
    }}
 
+   int curSigDir = buySig ? 1 : (sellSig ? -1 : 0);
+   if((InpUseStopReentry || g_entryOrderMode != EAQ_ORDER_MARKET) && (curSigDir != g_lastEntryDir))
+   {{
+      trade.CancelAllPending(_Symbol, InpMagicNumber);
+      g_reentryArmed = false;
+   }}
+   ulong _pTk = 0; ENUM_ORDER_TYPE _pTp = ORDER_TYPE_BUY_STOP;
+   if(EAQ_HasPendingOrder(_Symbol, InpMagicNumber, _pTk, _pTp)) return;
+
    if(!buySig && !sellSig) return;
 
    double atr1 = atrBuf[0];
@@ -873,41 +1043,10 @@ void OnTick()
    if(slDist < 0.5 * atr1) slDist = 0.5 * atr1;
    if(slDist > 4.0 * atr1) slDist = 4.0 * atr1;
 
-   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-
    if(buySig)
-   {{
-      double entry  = ask;
-      double virtSL = NormalizeDouble(entry - slDist, _Digits);
-      double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, true, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
-      double tpPrc  = NormalizeDouble(entry + slDist * InpTPRR, _Digits);
-      if(trade.Buy(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
-      {{
-         g_virtSL       = virtSL;
-         g_initRiskDist = slDist;
-         if(InpTgOnOpen && g_tg.IsEnabled())
-            g_tg.SendEventAlert("OPEN_BUY", "{ea_name} {variant}", _Symbol, "{tf_str}", "LIVE",
-               StringFormat("BUY %.2f lot @ %.2f | VirtSL: %.2f | HardSL: %.2f | TP: %.2f", InpFixedLot, entry, virtSL, hardSL, tpPrc),
-               EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber), InpMaxDailyLoss);
-      }}
-   }}
+      EAQ_ExecuteEntry(true, slDist, InpTPRR, {_mql_str(variant)});
    else if(sellSig)
-   {{
-      double entry  = bid;
-      double virtSL = NormalizeDouble(entry + slDist, _Digits);
-      double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, false, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
-      double tpPrc  = NormalizeDouble(entry - slDist * InpTPRR, _Digits);
-      if(trade.Sell(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
-      {{
-         g_virtSL       = virtSL;
-         g_initRiskDist = slDist;
-         if(InpTgOnOpen && g_tg.IsEnabled())
-            g_tg.SendEventAlert("OPEN_SELL", "{ea_name} {variant}", _Symbol, "{tf_str}", "LIVE",
-               StringFormat("SELL %.2f lot @ %.2f | VirtSL: %.2f | HardSL: %.2f | TP: %.2f", InpFixedLot, entry, virtSL, hardSL, tpPrc),
-               EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber), InpMaxDailyLoss);
-      }}
-   }}
+      EAQ_ExecuteEntry(false, slDist, InpTPRR, {_mql_str(variant)});
 }}
 """
 
@@ -982,7 +1121,10 @@ int OnInit()
 
    trade.SetExpertMagicNumber(InpMagicNumber);
    trade.SetDeviationInPoints(InpSlippagePoints);
-   trade.ConfigureGuard(InpMaxSLUSD, InpSLOnBarClose, {tf_enum}, InpSessionStartMin, InpSessionEndMin, InpFriCloseMin, 10, true);
+   g_entryOrderMode   = EAQ_ParseOrderMode(InpEntryOrderMode);
+   g_reentryOrderMode = EAQ_ParseOrderMode(InpReentryOrderMode);
+   EAQ_LogBrokerSpecs(_Symbol);
+   trade.ConfigureGuard(InpMaxSLUSD, (InpSLOnBarClose && !InpUseStopReentry), {tf_enum}, InpSessionStartMin, InpSessionEndMin, InpFriCloseMin, 10, true);
 
    if(InpEMAPeriod > 0)
    {{
@@ -1113,6 +1255,15 @@ void OnTick()
 
    if(hasPos || !mktOK || friCut) return;
    if(InpMaxDailyLoss > 0.0 && todayPnL <= -InpMaxDailyLoss) return;
+   int curSigDir = buySig ? 1 : (sellSig ? -1 : 0);
+   if((InpUseStopReentry || g_entryOrderMode != EAQ_ORDER_MARKET) && (curSigDir != g_lastEntryDir))
+   {{
+      trade.CancelAllPending(_Symbol, InpMagicNumber);
+      g_reentryArmed = false;
+   }}
+   ulong _pTk = 0; ENUM_ORDER_TYPE _pTp = ORDER_TYPE_BUY_STOP;
+   if(EAQ_HasPendingOrder(_Symbol, InpMagicNumber, _pTk, _pTp)) return;
+
    if(!buySig && !sellSig) return;
 
    double extra  = InpExtraPips * InpPipSize;
@@ -1127,35 +1278,9 @@ void OnTick()
    if(maxD > 0.0 && slDist > maxD) slDist = maxD;
 
    if(buySig)
-   {{
-      double virtSL = NormalizeDouble(entry - slDist, _Digits);
-      double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, true, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
-      double tpPrc  = NormalizeDouble(entry + slDist * InpTPRR, _Digits);
-      if(trade.Buy(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
-      {{
-         g_virtSL       = virtSL;
-         g_initRiskDist = slDist;
-         if(InpTgOnOpen && g_tg.IsEnabled())
-            g_tg.SendEventAlert("OPEN_BUY", "{ea_name} {variant}", _Symbol, "{tf_str}", "LIVE",
-               StringFormat("BUY %.2f lot @ %.2f | VirtSL: %.2f | HardSL: %.2f | TP: %.2f", InpFixedLot, entry, virtSL, hardSL, tpPrc),
-               EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber), InpMaxDailyLoss);
-      }}
-   }}
+      EAQ_ExecuteEntry(true, slDist, InpTPRR, {_mql_str(variant)});
    else
-   {{
-      double virtSL = NormalizeDouble(entry + slDist, _Digits);
-      double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, false, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
-      double tpPrc  = NormalizeDouble(entry - slDist * InpTPRR, _Digits);
-      if(trade.Sell(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
-      {{
-         g_virtSL       = virtSL;
-         g_initRiskDist = slDist;
-         if(InpTgOnOpen && g_tg.IsEnabled())
-            g_tg.SendEventAlert("OPEN_SELL", "{ea_name} {variant}", _Symbol, "{tf_str}", "LIVE",
-               StringFormat("SELL %.2f lot @ %.2f | VirtSL: %.2f | HardSL: %.2f | TP: %.2f", InpFixedLot, entry, virtSL, hardSL, tpPrc),
-               EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber), InpMaxDailyLoss);
-      }}
-   }}
+      EAQ_ExecuteEntry(false, slDist, InpTPRR, {_mql_str(variant)});
 }}
 """
 
@@ -1243,7 +1368,10 @@ int OnInit()
 {chr(10).join(cond_inits) if cond_inits else "   // Condition string validation ready"}
    trade.SetExpertMagicNumber(InpMagicNumber);
    trade.SetDeviationInPoints(InpSlippagePoints);
-   trade.ConfigureGuard(InpMaxSLUSD, InpSLOnBarClose, {tf_enum}, InpSessionStartMin, InpSessionEndMin, InpFriCloseMin, 10, true);
+   g_entryOrderMode   = EAQ_ParseOrderMode(InpEntryOrderMode);
+   g_reentryOrderMode = EAQ_ParseOrderMode(InpReentryOrderMode);
+   EAQ_LogBrokerSpecs(_Symbol);
+   trade.ConfigureGuard(InpMaxSLUSD, (InpSLOnBarClose && !InpUseStopReentry), {tf_enum}, InpSessionStartMin, InpSessionEndMin, InpFriCloseMin, 10, true);
    g_dash.Init("EAQ_PRO_", StringFormat("{ea_name} {variant} | %s {tf_str} [Fixed %.2f]", _Symbol, InpFixedLot), InpShowDashboard);
    g_tg.Init(InpTgBotToken, InpTgChatID, InpUseTelegram);
    if(EAQ_IsVisualChart()) EventSetTimer(1);
@@ -1302,6 +1430,15 @@ void OnTick()
    int sigDir = 0;
    double slDist = 0.0;
    EvaluateCustomSignal(sigDir, slDist);
+
+   if((InpUseStopReentry || g_entryOrderMode != EAQ_ORDER_MARKET) && (sigDir != g_lastEntryDir))
+   {{
+      trade.CancelAllPending(_Symbol, InpMagicNumber);
+      g_reentryArmed = false;
+   }}
+   ulong _pTk = 0; ENUM_ORDER_TYPE _pTp = ORDER_TYPE_BUY_STOP;
+   if(EAQ_HasPendingOrder(_Symbol, InpMagicNumber, _pTk, _pTp)) return;
+
    if(sigDir == 0 || slDist <= 0.0) return;
 
    double minD = EAQ_UsdToPriceDist(_Symbol, InpFixedLot, InpMinSLUSD);
@@ -1309,41 +1446,10 @@ void OnTick()
    if(minD > 0.0 && slDist < minD) slDist = minD;
    if(maxD > 0.0 && slDist > maxD) slDist = maxD;
 
-   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-
    if(sigDir > 0)
-   {{
-      double entry  = ask;
-      double virtSL = NormalizeDouble(entry - slDist, _Digits);
-      double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, true, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
-      double tpPrc  = NormalizeDouble(entry + slDist * InpTPRR, _Digits);
-      if(trade.Buy(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
-      {{
-         g_virtSL       = virtSL;
-         g_initRiskDist = slDist;
-         if(InpTgOnOpen && g_tg.IsEnabled())
-            g_tg.SendEventAlert("OPEN_BUY", "{ea_name} {variant}", _Symbol, "{tf_str}", "LIVE",
-               StringFormat("BUY %.2f lot @ %.2f | VirtSL: %.2f | HardSL: %.2f | TP: %.2f", InpFixedLot, entry, virtSL, hardSL, tpPrc),
-               EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber), InpMaxDailyLoss);
-      }}
-   }}
+      EAQ_ExecuteEntry(true, slDist, InpTPRR, {_mql_str(variant)});
    else
-   {{
-      double entry  = bid;
-      double virtSL = NormalizeDouble(entry + slDist, _Digits);
-      double hardSL = InpSLOnBarClose ? EAQ_CalcHardCapSL(_Symbol, false, entry, InpFixedLot, InpMaxSLUSD) : virtSL;
-      double tpPrc  = NormalizeDouble(entry - slDist * InpTPRR, _Digits);
-      if(trade.Sell(InpFixedLot, _Symbol, entry, hardSL, tpPrc, {_mql_str(variant)}))
-      {{
-         g_virtSL       = virtSL;
-         g_initRiskDist = slDist;
-         if(InpTgOnOpen && g_tg.IsEnabled())
-            g_tg.SendEventAlert("OPEN_SELL", "{ea_name} {variant}", _Symbol, "{tf_str}", "LIVE",
-               StringFormat("SELL %.2f lot @ %.2f | VirtSL: %.2f | HardSL: %.2f | TP: %.2f", InpFixedLot, entry, virtSL, hardSL, tpPrc),
-               EAQ_GetTodayClosedPnL(_Symbol, InpMagicNumber), InpMaxDailyLoss);
-      }}
-   }}
+      EAQ_ExecuteEntry(false, slDist, InpTPRR, {_mql_str(variant)});
 }}
 """
 

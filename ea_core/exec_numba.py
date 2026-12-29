@@ -4,6 +4,63 @@ import numpy as np
 from numba import njit
 from ea_core import apply_sl_cap, is_in_session
 
+# MT5 Order Execution Modes (1:1 parity with ENUM_EAQ_ORDER_MODE in RiskGuard.mqh)
+ORDER_MODE_MARKET = 0  # Buy Market / Sell Market
+ORDER_MODE_STOP   = 1  # Buy Stop / Sell Stop
+ORDER_MODE_LIMIT  = 2  # Buy Limit / Sell Limit
+
+
+@njit(cache=False)
+def _is_valid_mt5_pending(
+    pend_dir: int,
+    pend_mode: int,
+    pend_price: float,
+    sl_price: float,
+    tp_price: float,
+    bid: float,
+    ask: float,
+    stop_level_usd: float,
+) -> bool:
+    """Validate BuyStop / SellStop / BuyLimit / SellLimit against MT5 SYMBOL_TRADE_STOPS_LEVEL."""
+    sd = stop_level_usd if stop_level_usd > 0.0 else 0.0
+    eps = 1e-9
+    if pend_mode == 1:  # STOP
+        if pend_dir == 1:  # BUY_STOP
+            if pend_price < ask + sd - eps:
+                return False
+            if sl_price > 0.0 and (pend_price - sl_price) < sd - eps:
+                return False
+            if tp_price > 0.0 and (tp_price - pend_price) < sd - eps:
+                return False
+            return True
+        else:  # SELL_STOP
+            if pend_price > bid - sd + eps:
+                return False
+            if sl_price > 0.0 and (sl_price - pend_price) < sd - eps:
+                return False
+            if tp_price > 0.0 and (pend_price - tp_price) < sd - eps:
+                return False
+            return True
+    elif pend_mode == 2:  # LIMIT
+        if pend_dir == 1:  # BUY_LIMIT
+            if pend_price > ask - sd + eps:
+                return False
+            if sl_price > 0.0 and (pend_price - sl_price) < sd - eps:
+                return False
+            if tp_price > 0.0 and (tp_price - pend_price) < sd - eps:
+                return False
+            return True
+        else:  # SELL_LIMIT
+            if pend_price < bid + sd - eps:
+                return False
+            if sl_price > 0.0 and (sl_price - pend_price) < sd - eps:
+                return False
+            if tp_price > 0.0 and (pend_price - tp_price) < sd - eps:
+                return False
+            return True
+    return False
+
+
 
 @njit(cache=False)
 def compute_bar_first_ticks(times_ms: np.ndarray, bar_open_ms: np.ndarray) -> np.ndarray:
@@ -69,6 +126,11 @@ def simulate_bar_signals(
     trail_start_r: float = 1.5,
     trail_dist_r: float = 1.0,
     trail_step_pips: float = 1.0,
+    commission_per_lot: float = 0.0,
+    swap_long_per_lot: float = 0.0,
+    swap_short_per_lot: float = 0.0,
+    swap_triple_dow: int = 2,
+    stop_level_usd: float = 0.0,
 ):
     n_ticks = len(times_ms)
     n_bars = len(bar_open_ms)
@@ -108,6 +170,7 @@ def simulate_bar_signals(
     pos_be_done = False
     pos_trail_active = False
     pos_lot = fixed_lot
+    pos_swap = 0.0
 
     pending_bar_eval = False
     be_offset = be_offset_pips * pip_size
@@ -128,6 +191,11 @@ def simulate_bar_signals(
 
         day = ts // 86_400_000
         if day != cur_day:
+            if cur_day >= 0 and pos_dir != 0 and (swap_long_per_lot != 0.0 or swap_short_per_lot != 0.0):
+                prev_dow = (cur_day + 3) % 7
+                swap_mult = 3.0 if prev_dow == swap_triple_dow else 1.0
+                swap_rate = swap_long_per_lot if pos_dir == 1 else swap_short_per_lot
+                pos_swap += swap_rate * pos_lot * swap_mult
             cur_day = day
             daily_pnl = 0.0
             daily_paused = False
@@ -212,7 +280,7 @@ def simulate_bar_signals(
                         close_p = ask
 
             if hit_reason != 0:
-                pnl = (close_p - pos_entry) * pos_dir * pos_lot * contract_size
+                pnl = (close_p - pos_entry) * pos_dir * pos_lot * contract_size - (pos_lot * commission_per_lot) + pos_swap
                 balance += pnl
                 daily_pnl += pnl
                 if daily_loss_limit > 0.0 and daily_pnl <= -daily_loss_limit:
@@ -238,6 +306,7 @@ def simulate_bar_signals(
                 pos_dir = 0
                 pos_be_done = False
                 pos_trail_active = False
+                pos_swap = 0.0
 
         # 2. Closed-bar evaluation inside open market (SL bar-close runs even outside session)
         if pending_bar_eval and mkt_open and (not fri_cut) and b >= min_warmup:
@@ -249,7 +318,7 @@ def simulate_bar_signals(
                 sl_bar_hit = (pos_dir == 1 and c_closed <= pos_sl) or (pos_dir == -1 and c_closed >= pos_sl)
                 if sl_bar_hit:
                     close_p = bid if pos_dir == 1 else ask
-                    pnl = (close_p - pos_entry) * pos_dir * pos_lot * contract_size
+                    pnl = (close_p - pos_entry) * pos_dir * pos_lot * contract_size - (pos_lot * commission_per_lot) + pos_swap
                     balance += pnl
                     daily_pnl += pnl
                     if daily_loss_limit > 0.0 and daily_pnl <= -daily_loss_limit:
@@ -275,6 +344,7 @@ def simulate_bar_signals(
                     pos_dir = 0
                     pos_be_done = False
                     pos_trail_active = False
+                    pos_swap = 0.0
 
             # 2b. Entry Signal from precomputed bar_sig / bar_sl_raw (active session only)
             if pos_dir == 0 and (not daily_paused) and is_in_session(ts, session_start_min, session_end_min):
@@ -289,8 +359,9 @@ def simulate_bar_signals(
                     min_ok = (min_sl_usd <= 0.0) or (sl_usd_001 >= min_sl_usd)
                     eff_cap = sl_cap_mode if max_sl_usd > 0.0 else 0
                     cap_ok, sl_sd, tp_sd = apply_sl_cap(sl_dist, eff_cap, max_sl_usd, base_lot_mult)
+                    stop_ok = (stop_level_usd <= 0.0) or (sl_sd >= stop_level_usd - 1e-9)
 
-                    if sl_ok and sl_dist > 0.0 and min_ok and cap_ok and sl_sd > 0.0:
+                    if sl_ok and sl_dist > 0.0 and min_ok and cap_ok and sl_sd > 0.0 and stop_ok:
                         sl_p = np.round((entry_p - sl_sd) * 100.0) / 100.0 if sig == 1 else np.round((entry_p + sl_sd) * 100.0) / 100.0
                         tp_p = 0.0
                         if tp_rr > 0.0:
@@ -310,12 +381,13 @@ def simulate_bar_signals(
                             pos_be_done = False
                             pos_trail_active = False
                             pos_lot = lot
+                            pos_swap = 0.0
 
         floating = 0.0
         if pos_dir == 1:
-            floating = (bid - pos_entry) * pos_lot * contract_size
+            floating = (bid - pos_entry) * pos_lot * contract_size + pos_swap
         elif pos_dir == -1:
-            floating = (pos_entry - ask) * pos_lot * contract_size
+            floating = (pos_entry - ask) * pos_lot * contract_size + pos_swap
         equity = balance + floating
         if equity > peak_equity:
             peak_equity = equity
@@ -336,7 +408,7 @@ def simulate_bar_signals(
 
     if pos_dir != 0 and n_ticks > 0:
         close_p = bids[n_ticks - 1] if pos_dir == 1 else asks[n_ticks - 1]
-        pnl = (close_p - pos_entry) * pos_dir * pos_lot * contract_size
+        pnl = (close_p - pos_entry) * pos_dir * pos_lot * contract_size - (pos_lot * commission_per_lot) + pos_swap
         balance += pnl
         if pnl > 0.0:
             gross_profit += pnl
@@ -394,14 +466,26 @@ def simulate_stop_reentry(
     daily_loss_limit: float = 100.0,
     record_sl_trades: bool = False,
     max_records: int = 50000,
+    entry_mode: int = 0,
+    entry_offset_usd: float = 0.0,
+    reentry_mode: int = 1,
+    stop_level_usd: float = 0.0,
+    swap_long_per_lot: float = 0.0,
+    swap_short_per_lot: float = 0.0,
+    swap_triple_dow: int = 2,
 ):
     """
-    Realistic full-tick Pending Buy/Sell Stop Re-Entry engine (MT5 parity).
+    Realistic full-tick MT5 Execution & Re-Entry Engine (Market / Stop / Limit).
 
-    Enforces strict Session Lock (default 01:05–23:55 Mon–Fri) and Friday Close
-    on EVERY tick so neither market entries nor pending Stop triggers can ever
-    fire during rollover/weekend. Tracks per-tick Floating Equity Max_DD, real
-    Bid/Ask entry spread, real SL tick slippage, and optional SL trade audit log.
+    Supports all 6 MT5 order types:
+      - entry_mode=0 (MARKET): Buy Market / Sell Market
+      - entry_mode=1 (STOP):   Buy Stop / Sell Stop (ask + entry_offset_usd / bid - entry_offset_usd)
+      - entry_mode=2 (LIMIT):  Buy Limit / Sell Limit (ask - entry_offset_usd / bid + entry_offset_usd)
+      - reentry_mode=1 (STOP) or 2 (LIMIT) after SL hit (with reentry_delay_ms)
+    Enforces MT5 SYMBOL_TRADE_STOPS_LEVEL (stop_level_usd), commission_usd,
+    overnight swap (swap_long/short_per_lot with 3x Wednesday rollover),
+    strict Session Lock (01:05–23:55 Mon–Fri) + Friday Close on EVERY tick,
+    and per-tick Floating Equity Max_DD.
     """
     n_ticks = len(times_ms)
     n_bars = len(bar_open_ms)
@@ -428,9 +512,12 @@ def simulate_stop_reentry(
     pos_tp = 0.0
     pos_sl_orig = 0.0
     pos_spread = 0.0
+    pos_swap = 0.0
 
     has_pend = False
     pend_dir = 0
+    pend_mode = 1   # 1=STOP, 2=LIMIT
+    pend_is_re = 0
     pend_price = 0.0
     pend_tp = 0.0
     pend_sl_orig = 0.0
@@ -470,6 +557,11 @@ def simulate_stop_reentry(
         t0_dow = ((t0_ms // 86_400_000) + 3) % 7
 
         if day_id != cur_day:
+            if cur_day >= 0 and in_pos and (swap_long_per_lot != 0.0 or swap_short_per_lot != 0.0):
+                prev_dow = (cur_day + 3) % 7
+                sw_mult = 3.0 if prev_dow == swap_triple_dow else 1.0
+                sw_rate = swap_long_per_lot if pos_dir == 1 else swap_short_per_lot
+                pos_swap += sw_rate * fixed_lot * sw_mult
             cur_day = day_id
             daily_pnl = 0.0
 
@@ -490,7 +582,7 @@ def simulate_stop_reentry(
         if t0_fri_close:
             if in_pos:
                 exit_p = bids[t0] if pos_dir == 1 else asks[t0]
-                pnl = (exit_p - pos_entry) * pos_dir * fixed_lot * contract_size - commission_usd
+                pnl = (exit_p - pos_entry) * pos_dir * fixed_lot * contract_size - commission_usd + pos_swap
                 bal += pnl
                 daily_pnl += pnl
                 if pnl > 0.0:
@@ -504,27 +596,49 @@ def simulate_stop_reentry(
                 if peak - bal > max_dd:
                     max_dd = peak - bal
                 in_pos = False
+                pos_swap = 0.0
             has_pend = False
             continue
 
         # Mở lệnh mới từ tín hiệu nến (chỉ trong phiên Mon-Fri 01:05-23:55)
         if (not in_pos) and (not has_pend) and bsig != 0 and t0_in_sess and (daily_pnl > -daily_loss_limit):
-            if bsig == 1:
-                pos_entry = asks[t0]
-                pos_sl = pos_entry - sl_tight_usd
-                pos_tp = pos_entry + bar_sl_orig[b] * tp_rr
-            else:
-                pos_entry = bids[t0]
-                pos_sl = pos_entry + sl_tight_usd
-                pos_tp = pos_entry - bar_sl_orig[b] * tp_rr
-            pos_dir = bsig
-            pos_is_re = 0
-            pos_open_ms = t0_ms
-            pos_sl_orig = bar_sl_orig[b]
-            pos_spread = asks[t0] - bids[t0]
-            in_pos = True
-            sum_spread_entry += pos_spread
-            cnt_entry += 1
+            sl_ok = (stop_level_usd <= 0.0) or (sl_tight_usd >= stop_level_usd - 1e-9)
+            if sl_ok:
+                if entry_mode == 0:  # BUY_MARKET / SELL_MARKET
+                    if bsig == 1:
+                        pos_entry = asks[t0]
+                        pos_sl = pos_entry - sl_tight_usd
+                        pos_tp = pos_entry + bar_sl_orig[b] * tp_rr
+                    else:
+                        pos_entry = bids[t0]
+                        pos_sl = pos_entry + sl_tight_usd
+                        pos_tp = pos_entry - bar_sl_orig[b] * tp_rr
+                    pos_dir = bsig
+                    pos_is_re = 0
+                    pos_open_ms = t0_ms
+                    pos_sl_orig = bar_sl_orig[b]
+                    pos_spread = asks[t0] - bids[t0]
+                    pos_swap = 0.0
+                    in_pos = True
+                    sum_spread_entry += pos_spread
+                    cnt_entry += 1
+                elif entry_mode == 1 or entry_mode == 2:  # STOP or LIMIT initial entry
+                    off = entry_offset_usd if entry_offset_usd > 0.0 else stop_level_usd
+                    if entry_mode == 1:  # BUY_STOP / SELL_STOP
+                        cand_p = (asks[t0] + off) if bsig == 1 else (bids[t0] - off)
+                    else:                # BUY_LIMIT / SELL_LIMIT
+                        cand_p = (asks[t0] - off) if bsig == 1 else (bids[t0] + off)
+                    cand_sl = (cand_p - sl_tight_usd) if bsig == 1 else (cand_p + sl_tight_usd)
+                    cand_tp = (cand_p + bar_sl_orig[b] * tp_rr) if bsig == 1 else (cand_p - bar_sl_orig[b] * tp_rr)
+                    if _is_valid_mt5_pending(bsig, entry_mode, cand_p, cand_sl, cand_tp, bids[t0], asks[t0], stop_level_usd):
+                        has_pend = True
+                        pend_dir = bsig
+                        pend_mode = entry_mode
+                        pend_is_re = 0
+                        pend_price = cand_p
+                        pend_tp = cand_tp
+                        pend_sl_orig = bar_sl_orig[b]
+                        pend_ready_ms = t0_ms
 
         # Quét từng tick thực tế trong nến
         for k in range(t0, t1):
@@ -536,6 +650,11 @@ def simulate_stop_reentry(
             tk_min = (t_ms % 86_400_000) // 60_000
             tk_dow = (tk_day + 3) % 7
             if tk_day != cur_day:
+                if cur_day >= 0 and in_pos and (swap_long_per_lot != 0.0 or swap_short_per_lot != 0.0):
+                    prev_dow = (cur_day + 3) % 7
+                    sw_mult = 3.0 if prev_dow == swap_triple_dow else 1.0
+                    sw_rate = swap_long_per_lot if pos_dir == 1 else swap_short_per_lot
+                    pos_swap += sw_rate * fixed_lot * sw_mult
                 cur_day = tk_day
                 daily_pnl = 0.0
 
@@ -552,7 +671,7 @@ def simulate_stop_reentry(
             if tk_fri_close:
                 if in_pos:
                     exit_p = bid if pos_dir == 1 else ask
-                    pnl = (exit_p - pos_entry) * pos_dir * fixed_lot * contract_size - commission_usd
+                    pnl = (exit_p - pos_entry) * pos_dir * fixed_lot * contract_size - commission_usd + pos_swap
                     bal += pnl
                     daily_pnl += pnl
                     if pnl > 0.0:
@@ -566,6 +685,7 @@ def simulate_stop_reentry(
                     if peak - bal > max_dd:
                         max_dd = peak - bal
                     in_pos = False
+                    pos_swap = 0.0
                 has_pend = False
                 continue
 
@@ -583,7 +703,7 @@ def simulate_stop_reentry(
                     sum_slip_sl += slip
                     cnt_sl += 1
 
-                    pnl = (exit_p - pos_entry) * pos_dir * fixed_lot * contract_size - commission_usd
+                    pnl = (exit_p - pos_entry) * pos_dir * fixed_lot * contract_size - commission_usd + pos_swap
                     bal += pnl
                     daily_pnl += pnl
                     if pnl > 0.0:
@@ -610,23 +730,32 @@ def simulate_stop_reentry(
                         out_pnl[rec_n] = pnl
                         rec_n += 1
 
-                    # Chỉ đặt lệnh chờ Stop Re-entry nếu đang trong phiên hợp lệ
-                    if tk_in_sess and (daily_pnl > -daily_loss_limit):
-                        has_pend = True
-                        pend_dir = pos_dir
-                        pend_price = (
-                            pos_entry
-                            if reentry_dist == sl_tight_usd
-                            else (pos_sl + pos_dir * reentry_dist)
-                        )
-                        pend_tp = pos_tp
-                        pend_sl_orig = pos_sl_orig
-                        pend_ready_ms = t_ms + reentry_delay_ms
+                    # Chỉ đặt lệnh chờ Re-entry (STOP hoặc LIMIT) nếu trong phiên hợp lệ & thỏa StopLevel
+                    if tk_in_sess and (daily_pnl > -daily_loss_limit) and (reentry_mode == 1 or reentry_mode == 2):
+                        if reentry_mode == 1:  # BUY_STOP / SELL_STOP
+                            cand_p = (
+                                pos_entry
+                                if reentry_dist == sl_tight_usd
+                                else (pos_sl + pos_dir * reentry_dist)
+                            )
+                        else:                  # BUY_LIMIT / SELL_LIMIT (pullback deeper)
+                            cand_p = pos_sl - pos_dir * reentry_dist
+                        cand_sl = (cand_p - sl_tight_usd) if pos_dir == 1 else (cand_p + sl_tight_usd)
+                        if _is_valid_mt5_pending(pos_dir, reentry_mode, cand_p, cand_sl, pos_tp, bid, ask, stop_level_usd):
+                            has_pend = True
+                            pend_dir = pos_dir
+                            pend_mode = reentry_mode
+                            pend_is_re = 1
+                            pend_price = cand_p
+                            pend_tp = pos_tp
+                            pend_sl_orig = pos_sl_orig
+                            pend_ready_ms = t_ms + reentry_delay_ms
                     in_pos = False
+                    pos_swap = 0.0
 
                 elif hit_tp:
                     exit_p = pos_tp
-                    pnl = (exit_p - pos_entry) * pos_dir * fixed_lot * contract_size - commission_usd
+                    pnl = (exit_p - pos_entry) * pos_dir * fixed_lot * contract_size - commission_usd + pos_swap
                     bal += pnl
                     daily_pnl += pnl
                     if pnl > 0.0:
@@ -640,29 +769,37 @@ def simulate_stop_reentry(
                     if peak - bal > max_dd:
                         max_dd = peak - bal
                     in_pos = False
+                    pos_swap = 0.0
                     has_pend = False
 
             elif has_pend and tk_in_sess and (t_ms >= pend_ready_ms):
-                trig = (ask >= pend_price) if pend_dir == 1 else (bid <= pend_price)
+                if pend_mode == 1:  # STOP trigger (BuyStop: ask >= pend_price, SellStop: bid <= pend_price)
+                    trig = (ask >= pend_price) if pend_dir == 1 else (bid <= pend_price)
+                    fill_p = ask if pend_dir == 1 else bid
+                else:               # LIMIT trigger (BuyLimit: ask <= pend_price, SellLimit: bid >= pend_price)
+                    trig = (ask <= pend_price) if pend_dir == 1 else (bid >= pend_price)
+                    fill_p = pend_price
                 if trig and (daily_pnl > -daily_loss_limit):
                     pos_dir = pend_dir
-                    pos_is_re = 1
+                    pos_is_re = pend_is_re
                     pos_open_ms = t_ms
-                    pos_entry = ask if pos_dir == 1 else bid
+                    pos_entry = fill_p
                     pos_sl = pos_entry - sl_tight_usd if pos_dir == 1 else pos_entry + sl_tight_usd
                     pos_tp = pend_tp
                     pos_sl_orig = pend_sl_orig
                     pos_spread = ask - bid
+                    pos_swap = 0.0
                     in_pos = True
                     has_pend = False
-                    n_reentries += 1
+                    if pend_is_re == 1:
+                        n_reentries += 1
                     sum_spread_entry += pos_spread
                     cnt_entry += 1
 
             # Cập nhật Floating Equity Max_DD theo từng tick (chuẩn MT5 Strategy Tester)
             if in_pos:
                 flt_p = bid if pos_dir == 1 else ask
-                eq = bal + (flt_p - pos_entry) * pos_dir * fixed_lot * contract_size
+                eq = bal + (flt_p - pos_entry) * pos_dir * fixed_lot * contract_size + pos_swap
             else:
                 eq = bal
             if eq > peak:
@@ -684,4 +821,5 @@ def simulate_stop_reentry(
         out_entry[:rec_n], out_sl[:rec_n], out_exit[:rec_n],
         out_spread[:rec_n], out_slip[:rec_n], out_pnl[:rec_n],
     )
+
 
