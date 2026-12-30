@@ -855,4 +855,90 @@ def simulate_stop_reentry(
     )
 
 
+REASON_CODE_MAP = {
+    1: "SL",
+    2: "TP",
+    3: "SIG_EXIT",
+    4: "END_OF_TEST",
+    5: "BE",
+    6: "HARD_SL_CAP",
+    7: "BAR_CLOSE_SL",
+    8: "FRI_CLOSE",
+    9: "TRAIL_SL",
+}
+
+
+def sim_result_to_trades_df(res: tuple, *, contract_size: float = 100.0):
+    """
+    Canonical converter from `simulate_bar_signals(...)` 18-tuple to a clean,
+    tz-naive `colab_trades_df` (prevents manual tuple-index shift bugs like
+    `Open_Price=0.01` or `Reason=CODE_3759`).
+    """
+    import pandas as pd
+
+    if not isinstance(res, tuple) or len(res) < 18:
+        raise ValueError(
+            f"[sim_result_to_trades_df] Expected 18-element tuple from simulate_bar_signals, got {type(res).__name__} len={len(res) if isinstance(res, tuple) else 'N/A'}"
+        )
+
+    (
+        _net, _mdd, _rf, _pf, _n_tr, _wr, _eq_curve,
+        t_open_ms, t_close_ms, t_dir, t_vol, t_open_p, t_sl, t_tp,
+        t_close_p, t_reason, t_profit, t_bal,
+    ) = res[:18]
+
+    n = len(t_open_ms)
+    if n == 0:
+        return pd.DataFrame(columns=[
+            "Trade_No", "Open_Time", "Open_Time_UTC", "Close_Time", "Close_Time_UTC",
+            "Dir", "Type", "Volume", "Open_Price", "SL", "TP", "Close_Price",
+            "Reason", "PnL", "Balance", "Risk_USD", "R_Mult", "Streak_Before",
+        ])
+
+    open_dt = pd.to_datetime(np.asarray(t_open_ms, dtype=np.int64), unit="ms")
+    close_dt = pd.to_datetime(np.asarray(t_close_ms, dtype=np.int64), unit="ms")
+    dir_arr = np.asarray(t_dir, dtype=np.int64)
+    vol_arr = np.asarray(t_vol, dtype=np.float64)
+    op_arr = np.asarray(t_open_p, dtype=np.float64)
+    sl_arr = np.asarray(t_sl, dtype=np.float64)
+    tp_arr = np.asarray(t_tp, dtype=np.float64)
+    cp_arr = np.asarray(t_close_p, dtype=np.float64)
+    rsn_arr = np.asarray(t_reason, dtype=np.int64)
+    pnl_arr = np.asarray(t_profit, dtype=np.float64)
+    bal_arr = np.asarray(t_bal, dtype=np.float64)
+
+    risk_usd = np.abs(op_arr - sl_arr) * vol_arr * float(contract_size)
+    r_mult = np.where(risk_usd > 1e-6, pnl_arr / risk_usd, 0.0)
+    streaks = np.zeros(n, dtype=np.int64)
+    cur_st = 0
+    for i in range(n):
+        streaks[i] = cur_st
+        if pnl_arr[i] <= 0.0:
+            cur_st += 1
+        else:
+            cur_st = 0
+
+    return pd.DataFrame({
+        "Trade_No": np.arange(1, n + 1, dtype=np.int64),
+        "Open_Time": open_dt,
+        "Open_Time_UTC": open_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "Close_Time": close_dt,
+        "Close_Time_UTC": close_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "Dir": dir_arr,
+        "Type": np.where(dir_arr == 1, "buy", "sell"),
+        "Volume": vol_arr,
+        "Open_Price": op_arr,
+        "SL": sl_arr,
+        "TP": tp_arr,
+        "Close_Price": cp_arr,
+        "Reason": [REASON_CODE_MAP.get(int(c), f"CODE_{int(c)}") for c in rsn_arr],
+        "PnL": pnl_arr,
+        "Balance": bal_arr,
+        "Risk_USD": risk_usd,
+        "R_Mult": r_mult,
+        "Streak_Before": streaks,
+    })
+
+
+
 

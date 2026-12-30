@@ -1345,6 +1345,27 @@ def enable_changelog_guard(
                     + f"\n\n📖 HƯỚNG DẪN SỬA NHANH:\n{doc_txt}"
                 )
 
+        # Kiểm tra bắt buộc dùng GitHub ea_core.stage6 (chặn viết lại Stage 6 cục bộ 1,000 dòng!)
+        if stg_num == 6 and "# skip stage6_core_guard" not in code:
+            uses_core_s6 = ("run_stage6_standard" in code) or ("run_stage6_release" in code)
+            writes_local_s6 = any(tok in code for tok in ("PdfPages(", "FancyBboxPatch(", "plt.figure(", "EA_Quant_Report.html"))
+            if writes_local_s6 and not uses_core_s6:
+                doc_s6 = (
+                    "KHÔNG viết lại code vẽ chart / xuất HTML-PDF cục bộ ở Stage 6!\n"
+                    "Hãy dùng hàm chuẩn duy nhất trên GitHub để đồng bộ mọi project:\n"
+                    "  import ea_core.stage6 as s6\n"
+                    "  res_s6 = s6.run_stage6_standard(globals(), chart_overlays=CHART_OVERLAYS)"
+                )
+                display(HTML(
+                    f"<div style='margin:8px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+                    f"border-radius:6px;color:#ffa198;font-size:12.5px;'>"
+                    f"<b style='color:#f85149;'>⛔ [STAGE6_MUST_USE_GITHUB_CORE — {eff_label}]</b> "
+                    f"Cell Stage 6 đang tự viết code vẽ chart/xuất báo cáo cục bộ thay vì gọi <code>ea_core.stage6.run_stage6_standard()</code>."
+                    f"{_validator_doc_html(doc_s6)}</div>"
+                ))
+                if strict:
+                    raise RuntimeError(f"⛔ [STAGE6_MUST_USE_GITHUB_CORE — {eff_label}] Phải dùng ea_core.stage6.run_stage6_standard()!\n\n{doc_s6}")
+
         # Kiểm tra CHART_OVERLAYS ngay trước khi chạy Stage 6 Release
         if stg_num == 6 and ("run_stage6_standard" in code or "run_stage6_release" in code):
             if "series_dict=" not in code and "chart_overlays=" not in code:
@@ -1371,6 +1392,33 @@ def enable_changelog_guard(
                     continue
                 if not any(c in _val.columns for c in ("Open_Time_UTC", "Open_Time", "Entry_Time", "OpenTime")):
                     continue
+
+                # Chặn lệch cột schema (vd Open_Price=0.01 do gán nhầm Lot, hoặc Reason='CODE_3759')
+                _schema_errs = []
+                if "Open_Price" in _val.columns:
+                    _op_med = float(pd.to_numeric(_val["Open_Price"], errors="coerce").median() or 0.0)
+                    _bc_ref = ip.user_ns.get("bar_c") if ip.user_ns.get("bar_c") is not None else ip.user_ns.get("b_c")
+                    if _bc_ref is not None and len(_bc_ref) > 0:
+                        _bc_med = float(np.nanmedian(np.asarray(_bc_ref, dtype=np.float64)))
+                        if _bc_med > 10.0 and (_op_med < _bc_med * 0.5 or _op_med > _bc_med * 1.5):
+                            _schema_errs.append(f"`Open_Price` median={_op_med:.4f} lệch quá xa giá nến (~{_bc_med:.2f}) — nghi gán nhầm cột Lot!")
+                if "Reason" in _val.columns:
+                    _bad_code = _val["Reason"].astype(str).str.match(r"^CODE_\d{2,}$", na=False)
+                    if bool(_bad_code.any()):
+                        _ex = str(_val.loc[_bad_code, "Reason"].iloc[0])
+                        _schema_errs.append(f"`Reason` chứa mã bất thường `{_ex}` — nghi lệch index tuple!")
+                if _schema_errs:
+                    _doc_sc = "Dùng `ea_core.exec_numba.sim_result_to_trades_df(res)` thay vì unpack tuple thủ công!"
+                    display(HTML(
+                        f"<div style='margin:10px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+                        f"border-radius:6px;color:#ffa198;font-size:12.5px;'>"
+                        f"<b style='color:#f85149;'>⛔ [STAGE6_CORRUPT_TRADE_SCHEMA — {eff_label} / {_vn}]</b><br>"
+                        + "<br>".join(_schema_errs) + _validator_doc_html(_doc_sc) + "</div>"
+                    ))
+                    if strict:
+                        raise RuntimeError(f"⛔ [STAGE6_CORRUPT_TRADE_SCHEMA — {eff_label} / {_vn}] " + " | ".join(_schema_errs))
+                    break
+
                 ok_sess, det_sess = verify_trades_session_compliance(_val, df_name=_vn, stage_label=eff_label)
                 if not ok_sess:
                     doc_sess = _VALIDATOR_FIX_DOCS["CELL_TRADES_SESSION_VIOLATION"]

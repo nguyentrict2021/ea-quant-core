@@ -8,7 +8,9 @@ import inspect
 import json
 import math
 import os
+import re
 import shutil
+import textwrap
 import time
 import zipfile
 from typing import Any, Callable, Dict, List, Optional
@@ -99,14 +101,14 @@ def _default_overlays(ctx: dict, row: pd.Series, s_i: int, e_i: int) -> List[dic
             kind = str(ov.get("kind", "line")).lower()
             panel = str(ov.get("panel", "main")).lower()
             color = ov.get("color", palette[i % len(palette)])
-            if kind in ("line", "bar"):
+            if kind in ("line", "bar", "hist"):
                 arr = ov.get("data")
                 if arr is not None and len(arr) == n_bars:
                     out.append({
                         "kind": kind, "panel": panel, "x": xs,
                         "y": np.asarray(arr, dtype=np.float64)[s_i:e_i + 1],
                         "color": color, "lw": float(ov.get("lw", ov.get("width", 1.3))),
-                        "style": ov.get("style", "-"), "alpha": float(ov.get("alpha", 0.55 if kind == "bar" else 0.95)),
+                        "style": ov.get("style", "-"), "alpha": float(ov.get("alpha", 0.50 if kind in ("bar", "hist") else 0.95)),
                         "label": ov.get("label", name),
                     })
             elif kind == "band":
@@ -189,6 +191,59 @@ def _default_trade_cards(ctx: dict, row: pd.Series, metrics: dict):
     return c1, c2, c3
 
 
+def validate_stage6_trades_sanity(
+    df: pd.DataFrame,
+    bar_h: np.ndarray,
+    bar_l: np.ndarray,
+    *,
+    strict: bool = True,
+) -> tuple[bool, List[str]]:
+    """
+    Chặn lỗi lệch cột `colab_trades_df` (ví dụ `Open_Price=0.01` do gán nhầm cột Lot,
+    hoặc `Reason='CODE_3759'` do gán nhầm giá TP sang mã lý do) TRƯỚC khi vẽ chart Stage 6.
+    """
+    issues: List[str] = []
+    if df is None or len(df) == 0:
+        return True, issues
+
+    bh_f = np.asarray(bar_h, dtype=np.float64)
+    bl_f = np.asarray(bar_l, dtype=np.float64)
+    fin_h = bh_f[np.isfinite(bh_f) & (bh_f > 0)]
+    fin_l = bl_f[np.isfinite(bl_f) & (bl_f > 0)]
+    if len(fin_h) > 0 and len(fin_l) > 0:
+        px_lo = float(np.min(fin_l))
+        px_hi = float(np.max(fin_h))
+        for col in ("Open_Price", "Close_Price"):
+            if col in df.columns:
+                vals = pd.to_numeric(df[col], errors="coerce").dropna()
+                if len(vals) > 0:
+                    bad = vals[(vals < px_lo * 0.5) | (vals > px_hi * 1.5)]
+                    if len(bad) > 0:
+                        issues.append(
+                            f"[STAGE6_CORRUPT_TRADE_SCHEMA] Cột `{col}` có {len(bad)}/{len(vals)} giá trị bất thường "
+                            f"(vd {float(bad.iloc[0]):.4f}) nằm ngoài biên giá nến [{px_lo:.2f} .. {px_hi:.2f}]! "
+                            f"Rất có thể bị lệch index tuple (gán nhầm Lot=0.01 sang Open_Price). "
+                            f"Hãy dùng `ea_core.exec_numba.sim_result_to_trades_df(res)` thay vì unpack tuple thủ công!"
+                        )
+
+    if "Reason" in df.columns:
+        rsn_s = df["Reason"].astype(str)
+        bad_rsn = rsn_s[rsn_s.str.match(r"^CODE_\d{2,}$", na=False)]
+        if len(bad_rsn) > 0:
+            issues.append(
+                f"[STAGE6_CORRUPT_TRADE_SCHEMA] Cột `Reason` chứa {len(bad_rsn)} mã lạ dạng `{bad_rsn.iloc[0]}` "
+                f"(thường do lệch cột lấy nhầm giá TP/SL ép sang int). "
+                f"Hãy dùng `ea_core.exec_numba.sim_result_to_trades_df(res)`!"
+            )
+
+    if issues and strict:
+        raise RuntimeError(
+            "⛔ [STAGE6_CORRUPT_TRADE_SCHEMA] Phát hiện bảng lệnh `colab_trades_df` bị lệch cột:\n"
+            + "\n".join(f"  - {m}" for m in issues)
+        )
+    return (len(issues) == 0), issues
+
+
 def _draw_overlay_list(target_ax, ov_list: List[dict], s_i: int, e_i: int):
     has_label = False
     for ov in ov_list:
@@ -205,11 +260,25 @@ def _draw_overlay_list(target_ax, ov_list: List[dict], s_i: int, e_i: int):
                 alpha=ov.get("alpha", 0.95),
                 label=lbl,
             )
-        elif kind == "bar":
+        elif kind == "hist":
+            yv = np.nan_to_num(np.asarray(ov["y"], dtype=np.float64), nan=0.0)
+            cols = ["#26a69a" if v >= 0.0 else "#ef5350" for v in yv]
             target_ax.bar(
-                ov["x"], ov["y"],
+                ov["x"], yv,
                 width=0.72,
-                color=ov.get("color", "#58a6ff"),
+                color=cols,
+                alpha=ov.get("alpha", 0.45),
+                label=lbl,
+            )
+        elif kind == "bar":
+            yv = np.nan_to_num(np.asarray(ov["y"], dtype=np.float64), nan=0.0)
+            c = ov.get("color", "#58a6ff")
+            if str(c).lower() == "auto_sign":
+                c = ["#26a69a" if v >= 0.0 else "#ef5350" for v in yv]
+            target_ax.bar(
+                ov["x"], yv,
+                width=0.72,
+                color=c,
                 alpha=ov.get("alpha", 0.45),
                 label=lbl,
             )
@@ -246,6 +315,18 @@ def _draw_overlay_list(target_ax, ov_list: List[dict], s_i: int, e_i: int):
         )
 
 
+def _wrap_card_lines(lines_c: List[str], width: int = 44, max_lines: int = 4) -> str:
+    wrapped: List[str] = []
+    for ln in (lines_c or []):
+        parts = textwrap.wrap(str(ln), width=width, break_long_words=True, break_on_hyphens=False) or [""]
+        wrapped.extend(parts)
+    if len(wrapped) > max_lines:
+        wrapped = wrapped[:max_lines]
+        if len(wrapped[-1]) > width - 3:
+            wrapped[-1] = wrapped[-1][: width - 3] + "..."
+    return "\n".join(wrapped)
+
+
 def _render_trade_qa_chart(
     ctx: dict,
     row: pd.Series,
@@ -266,8 +347,9 @@ def _render_trade_qa_chart(
     is_win = pnl > 0.0
     ep, cp, sl, tp = float(row["Open_Price"]), float(row["Close_Price"]), float(row["SL"]), float(row["TP"])
     ei = int(row["Open_Bar"])
+    si = int(row["Sig_Bar"]) if ("Sig_Bar" in row.index and pd.notna(row["Sig_Bar"])) else max(0, ei - 1)
     xi = max(ei, int(row["Close_Bar"]))
-    s_i = max(0, ei - pre_entry_bars)
+    s_i = max(0, min(si, ei) - pre_entry_bars)
     e_i = min(n_bars - 1, xi + post_exit_bars)
     xs = np.arange(s_i, e_i + 1)
     o_w, h_w, l_w, c_w = bo[s_i:e_i + 1], bh[s_i:e_i + 1], bl[s_i:e_i + 1], bc[s_i:e_i + 1]
@@ -277,9 +359,9 @@ def _render_trade_qa_chart(
     sub_ovs = [o for o in all_ovs if str(o.get("panel", "main")).lower() == "sub"]
     has_sub = len(sub_ovs) > 0
 
-    fig = plt.figure(figsize=(13.0, 8.6 if has_sub else 7.6), facecolor="#0d1117")
+    fig = plt.figure(figsize=(13.2, 8.8 if has_sub else 7.8), facecolor="#0d1117")
     if has_sub:
-        gs = fig.add_gridspec(3, 1, height_ratios=[3.2, 1.05, 1.10], hspace=0.14, left=0.055, right=0.975, top=0.92, bottom=0.03)
+        gs = fig.add_gridspec(3, 1, height_ratios=[3.25, 1.15, 1.15], hspace=0.14, left=0.055, right=0.975, top=0.92, bottom=0.03)
         ax = fig.add_subplot(gs[0])
         ax_sub = fig.add_subplot(gs[1], sharex=ax)
         ax_c = fig.add_subplot(gs[2])
@@ -303,10 +385,26 @@ def _render_trade_qa_chart(
 
     _draw_overlay_list(ax, main_ovs, s_i, e_i)
 
-    if sl > 0:
-        ax.fill_between([ei, max(ei + 1, xi)], ep, sl, color="#ff5252", alpha=0.16)
-    if tp > 0:
-        ax.fill_between([ei, max(ei + 1, xi)], ep, tp, color="#00e676", alpha=0.12)
+    # Smart Y-Lim guard: keep candles + valid SL/TP/Entry/Exit sharp (never squished to 0!)
+    med_px = float(np.nanmedian(c_w)) if len(c_w) > 0 else 0.0
+    y_vals = [float(np.nanmin(l_w)), float(np.nanmax(h_w))]
+    for _p in (ep, cp, sl, tp):
+        if np.isfinite(_p) and _p > 0.0 and (med_px <= 0.0 or (med_px * 0.5 <= _p <= med_px * 1.5)):
+            y_vals.append(float(_p))
+    y_lo, y_hi = min(y_vals), max(y_vals)
+    y_pad = max((y_hi - y_lo) * 0.08, max(0.5, med_px * 0.001))
+    ax.set_ylim(y_lo - y_pad, y_hi + y_pad)
+
+    x_end_box = max(ei + 1, xi)
+    if sl > 0 and (med_px <= 0.0 or med_px * 0.5 <= sl <= med_px * 1.5):
+        ax.fill_between([ei, x_end_box], ep, sl, color="#ff5252", alpha=0.16)
+        ax.hlines(sl, ei, x_end_box, color="#ef5350", lw=1.2, alpha=0.85)
+    if tp > 0 and (med_px <= 0.0 or med_px * 0.5 <= tp <= med_px * 1.5):
+        ax.fill_between([ei, x_end_box], ep, tp, color="#00e676", alpha=0.12)
+        ax.hlines(tp, ei, x_end_box, color="#26a69a", lw=1.2, alpha=0.85)
+    ax.hlines(ep, ei, x_end_box, color="#00e5ff", ls="--", lw=0.9, alpha=0.75)
+    if s_i <= si <= e_i and si != ei:
+        ax.axvline(si, color="#ffd740", ls=":", lw=1.0, alpha=0.65)
     ax.scatter([ei], [ep], marker="^" if is_buy else "v", s=95, color="#00e5ff", zorder=6)
     ax.scatter([xi], [cp], marker="X", s=95, color="#00e676" if is_win else "#ff5252", zorder=6)
 
@@ -317,6 +415,12 @@ def _render_trade_qa_chart(
         _draw_overlay_list(ax_sub, sub_ovs, s_i, e_i)
         ax_sub.axvline(ei, color="#00e5ff", ls=":", lw=0.9, alpha=0.7)
         ax_sub.axvline(xi, color="#00e676" if is_win else "#ff5252", ls=":", lw=0.9, alpha=0.7)
+        if s_i <= si <= e_i:
+            first_sub_line = next((o for o in sub_ovs if o.get("kind") == "line" and len(o.get("y", [])) == len(xs)), None)
+            if first_sub_line is not None:
+                yv_si = float(first_sub_line["y"][si - s_i])
+                if np.isfinite(yv_si):
+                    ax_sub.scatter([si], [yv_si], s=85, facecolors="none", edgecolors="#ffd740", linewidths=1.8, zorder=7)
         ax_sub.set_xticks(xticks)
         ax_sub.set_xticklabels(xtick_lbls, fontsize=7.5, color="#c9d1d9")
         ax_sub.tick_params(colors="#c9d1d9", labelsize=8)
@@ -345,8 +449,8 @@ def _render_trade_qa_chart(
         (0.675, "#00e676" if is_win else "#ff5252", "3. DIEN BIEN & DONG LENH", c3),
     ]:
         ax_c.add_patch(FancyBboxPatch((cx, 0.04), 0.32, 0.90, boxstyle="round,pad=0.012", fc="#161b22", ec=ec, lw=1.3))
-        ax_c.text(cx + 0.015, 0.80, tc, color=ec, fontsize=8.8, fontweight="bold", va="center")
-        ax_c.text(cx + 0.015, 0.42, "\n".join(lines_c), color="#e6edf3", fontsize=8.0, va="center", linespacing=1.45)
+        ax_c.text(cx + 0.014, 0.82, tc, color=ec, fontsize=8.6, fontweight="bold", va="center")
+        ax_c.text(cx + 0.014, 0.42, _wrap_card_lines(lines_c, width=44, max_lines=4), color="#e6edf3", fontsize=7.8, va="center", linespacing=1.38)
 
     fig.savefig(out_png, dpi=chart_dpi, facecolor="#0d1117")
     plt.close(fig)
@@ -435,6 +539,7 @@ def run_stage6_release(
         df["Type"] = ["buy" if int(x) == 1 else "sell" for x in df.get("Dir", [1] * len(df))]
     df["Type"] = df["Type"].astype(str).str.lower()
     df["Dir"] = np.where(df["Type"] == "buy", 1, -1)
+    validate_stage6_trades_sanity(df, bh, bl, strict=True)
     df["Risk_USD"] = (df["Open_Price"] - df["SL"]).abs() * (100.0 * lots)
     df["R_Mult"] = np.where(df["Risk_USD"] > 1e-6, df["PnL"] / df["Risk_USD"], 0.0)
     df["Year"] = df["Close_Time_UTC"].dt.year

@@ -260,3 +260,94 @@ def test_invariant_6_universal_guards_and_rf_anomaly():
     assert not ok_u1 and "THIẾU cột tải `.mq5`" in det_u1
     ok_u2, _ = val.verify_cell_df_has_mq5_with_set(df_lab4d, df_name="df_lab4d", rendered_mq5_in_cell=True, stage_label="Lab 4D")
     assert ok_u2
+
+
+def test_invariant_7_stage6_unified_core_and_schema_guard(tmp_path):
+    """
+    INVARIANT 7 (Unified Stage 6 Core & Schema Sanity):
+      - `sim_result_to_trades_df` unpacks 18-tuple canonically (no Lot->Open_Price shift, no CODE_xxxx).
+      - `validate_stage6_trades_sanity` catches Open_Price=0.01 and Reason='CODE_3759'.
+      - `_render_trade_qa_chart` renders clean PNG with EMA100/EMA200 + MACD Histogram + textwrap cards.
+    """
+    import os
+    import ea_core.exec_numba as exn
+    import ea_core.stage6 as s6
+
+    # 7a. Canonical 18-tuple converter
+    fake_res = (
+        95.62, 20.0, 4.78, 2.5, 1, 100.0, np.array([1000.0, 1095.62]),
+        np.array([1794996000000], dtype=np.int64),
+        np.array([1795003200000], dtype=np.int64),
+        np.array([-1], dtype=np.int8),
+        np.array([0.01]),
+        np.array([3855.04]),
+        np.array([3875.04]),
+        np.array([3759.42]),
+        np.array([3759.42]),
+        np.array([2], dtype=np.int8),
+        np.array([95.62]),
+        np.array([1095.62]),
+    )
+    df_clean = exn.sim_result_to_trades_df(fake_res)
+    assert len(df_clean) == 1
+    assert df_clean.loc[0, "Type"] == "sell"
+    assert abs(float(df_clean.loc[0, "Open_Price"]) - 3855.04) < 1e-6
+    assert df_clean.loc[0, "Reason"] == "TP"
+
+    # 7b. Sanity guard catches shifted Lot=0.01 -> Open_Price & CODE_3759
+    bh = np.full(120, 3890.0)
+    bl = np.full(120, 3740.0)
+    df_corrupt = df_clean.copy()
+    df_corrupt["Open_Price"] = 0.01
+    df_corrupt["Reason"] = "CODE_3759"
+    ok_bad, errs_bad = s6.validate_stage6_trades_sanity(df_corrupt, bh, bl, strict=False)
+    assert not ok_bad
+    assert len(errs_bad) >= 2
+    assert any("Open_Price" in e for e in errs_bad)
+    assert any("CODE_3759" in e for e in errs_bad)
+
+    ok_good, errs_good = s6.validate_stage6_trades_sanity(df_clean, bh, bl, strict=False)
+    assert ok_good and len(errs_good) == 0
+
+    # 7c. Unified QA chart renders cleanly with EMA100/EMA200 + MACD hist + long wrapped card text
+    n_b = 120
+    bt = 1794700000000 + np.arange(n_b, dtype=np.int64) * 3_600_000
+    bc = 3860.0 - np.linspace(0, 100, n_b) + np.sin(np.arange(n_b) * 0.4) * 8.0
+    bo = np.roll(bc, 1); bo[0] = bc[0]
+    bh_s = np.maximum(bo, bc) + 6.0
+    bl_s = np.minimum(bo, bc) - 6.0
+    ema100 = bc + 30.0
+    ema200 = bc + 55.0
+    macd_l = np.linspace(-5.0, -22.0, n_b)
+    macd_s = np.linspace(-4.0, -16.0, n_b)
+    macd_h = macd_l - macd_s
+
+    row = df_clean.iloc[0].copy()
+    row["Open_Bar"] = 85
+    row["Sig_Bar"] = 84
+    row["Close_Bar"] = 92
+    ctx = {
+        "bo": bo, "bh": bh_s, "bl": bl_s, "bc": bc,
+        "bt_dt": pd.to_datetime(bt, unit="ms"), "n_bars": n_b, "lots": 0.01,
+        "chart_overlays": [
+            {"name": "EMA100", "kind": "line", "panel": "main", "data": ema100, "color": "#00e5ff"},
+            {"name": "EMA200", "kind": "line", "panel": "main", "data": ema200, "color": "#ff9800"},
+            {"name": "MACD_Hist", "kind": "hist", "panel": "sub", "data": macd_h, "label": "MACD Hist"},
+            {"name": "MACD", "kind": "line", "panel": "sub", "data": macd_l, "color": "#00e5ff"},
+            {"name": "Signal", "kind": "line", "panel": "sub", "data": macd_s, "color": "#ff9800"},
+            {"name": "Zero", "kind": "hline", "panel": "sub", "y": 0.0, "color": "#8b949e"},
+        ],
+    }
+    out_png = str(tmp_path / "qa_ema_macd_test.png")
+    s6._render_trade_qa_chart(
+        ctx, row, out_png, "XAUUSD", "H1", 40, 15, 110,
+        {"bt_max_streak": 7}, s6._default_overlays,
+        lambda c, r, m: (
+            ["SELL [2+0]: Close(3774.10) < EMA100(3886.07) | EMA200(3935.14) | MACD(-22.714) cat XUONG Signal(-15.944)",
+             "Entry: 3855.04 | SL: 3875.04 | TP: 3759.42"],
+            ["HardCap: $20 | BE: 1.5R | BarClose: True", "DayCap: $100 | Streak trc: 0/7"],
+            ["Exit: TP @ 3759.42", "PnL: +95.62 USD (+4.78R)"],
+        ),
+    )
+    assert os.path.isfile(out_png) and os.path.getsize(out_png) > 15_000
+
