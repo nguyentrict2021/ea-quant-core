@@ -2356,23 +2356,30 @@ void OnTick()
 
    if(InpShowDashboard && EAQ_IsVisualChart())
    {{
-      string stStr  = friCut ? "FRI_CUTOFF" : (mktOK ? "LIVE" : "WKND_PAUSE");
-      string posStr = hasPos ? ((pt == POSITION_TYPE_BUY) ? "BUY" : "SELL") : "FLAT";
-      double tpRRDisp = (InpSlAtrMult > 0.0) ? (InpTpAtrMult / InpSlAtrMult) : 3.0;
-      string cfgStr = StringFormat("EMA%d/%d MACD%d/%d/%d | RR=1:%.1f BE=%.1fR Cap=$%.0f",
-                                   InpEmaFast, InpEmaSlow, InpMacdFast, InpMacdSlow, InpMacdSignal, tpRRDisp, InpBETriggerR, InpMaxSLUSD);
+      double askD   = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      double bidD   = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      double slDistD = InpSlAtrMult * atr1;
+      double tpRRD   = (InpSlAtrMult > 0.0) ? (InpTpAtrMult / InpSlAtrMult) : 3.0;
+      string stStr   = friCut ? "FRI_CUTOFF" : (mktOK ? "LIVE" : "WKND_PAUSE");
+      string posStr  = hasPos ? ((pt == POSITION_TYPE_BUY) ? "BUY" : "SELL") : "FLAT";
+      string lastStr = buySig ? "BUY_SIG" : (sellSig ? "SELL_SIG" : "SCANNING");
+      string cfgStr  = StringFormat("EMA%d/%d MACD%d/%d/%d | RR=1:%.1f BE=%.1fR Cap=$%.0f",
+                                    InpEmaFast, InpEmaSlow, InpMacdFast, InpMacdSlow, InpMacdSignal, tpRRD, InpBETriggerR, InpMaxSLUSD);
       g_dash.Update(
-         stStr, posStr, cfgStr,
-         StringFormat("EMA100=%.2f EMA200=%.2f Gap=%.2f", e100, e200, emaGap),
-         StringFormat("MACD=%.3f Sig=%.3f | ATR14=%.2f", ml1, ms1, atr1),
-         StringFormat("VirtSL: %.2f | HardCap: $%.0f", g_virtSL, InpMaxSLUSD),
-         todayPnL, InpMaxDailyLoss,
-         StringFormat("[1]TREND C>E100>E200"), tu,
-         StringFormat("[2]GAP %.2f>=%.2f", emaGap, InpMinEmaGapAtr * atr1), (gapOK && minAtrOK),
-         StringFormat("[3]MACD %.3f>%.3f", ml1, ms1), mb,
-         StringFormat("[1]TREND C<E100<E200"), td,
-         StringFormat("[2]GAP %.2f>=%.2f", emaGap, InpMinEmaGapAtr * atr1), (gapOK && minAtrOK),
-         StringFormat("[3]MACD %.3f<%.3f", ml1, ms1), ms
+         InpFixedLot, InpMagicNumber, stStr, cfgStr,
+         "BUY CONDITIONS (EMA TREND + GAP + MACD)",
+         StringFormat("[1]TREND: %s | C1:%.2f E100:%.2f E200:%.2f", tu ? "PASS" : "WAIT", c1, e100, e200), tu,
+         StringFormat("[2]GAP  : %s | Gap:%.2f >= %.2f (ATR:%.2f)", (gapOK && minAtrOK) ? "PASS" : "WAIT", emaGap, InpMinEmaGapAtr * atr1, atr1), (gapOK && minAtrOK),
+         StringFormat("[3]MACD : %s | ML:%.3f > Sig:%.3f", mb ? "PASS" : "WAIT", ml1, ms1), mb,
+         StringFormat("Ent %.2f | VirtSL %.2f | TP %.2f", askD, c1 - slDistD, askD + slDistD * tpRRD),
+         "SELL CONDITIONS (EMA TREND + GAP + MACD)",
+         StringFormat("[1]TREND: %s | C1:%.2f E100:%.2f E200:%.2f", td ? "PASS" : "WAIT", c1, e100, e200), td,
+         StringFormat("[2]GAP  : %s | Gap:%.2f >= %.2f (ATR:%.2f)", (gapOK && minAtrOK) ? "PASS" : "WAIT", emaGap, InpMinEmaGapAtr * atr1, atr1), (gapOK && minAtrOK),
+         StringFormat("[3]MACD : %s | ML:%.3f < Sig:%.3f", ms ? "PASS" : "WAIT", ml1, ms1), ms,
+         StringFormat("Ent %.2f | VirtSL %.2f | TP %.2f", bidD, c1 + slDistD, bidD - slDistD * tpRRD),
+         StringFormat("C1>EMA100>EMA200 & MACD xUp Sig(EMA%d)", InpMacdSignal),
+         StringFormat("C1<EMA100<EMA200 & MACD xDn Sig(EMA%d)", InpMacdSignal),
+         todayPnL, InpMaxDailyLoss, posStr, lastStr, atr1
       );
    }}
 

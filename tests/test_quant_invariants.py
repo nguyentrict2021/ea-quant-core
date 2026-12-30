@@ -212,6 +212,10 @@ def test_invariant_5_mq5_strict_audit(strat, params, expect_stop_re):
     assert code.count("ENUM_EAQ_ORDER_MODE g_entryOrderMode") == 1
     assert "GetTickCount64()" not in code, "Do NOT use GetTickCount64() in MT5 Tester; use EAQ_NowMs()!"
     assert "EAQ_IsOurDeal(" in code and "[EAQ_REENTRY] ARMED" in code and "[EAQ_REENTRY] PLACED" in code and "[EAQ_REENTRY] FAILED" in code
+    import re as _re
+    assert not _re.search(r'StringFormat\s*\(\s*"[^"]*"\s*\)', code), "MQL5 compile error: 1-arg StringFormat() detected!"
+    if "g_dash.Update(" in code:
+        assert "InpFixedLot, InpMagicNumber," in code, "g_dash.Update() must use exact 27-arg CEAQProDashboard::Update signature!"
 
     expected_flag = "InpUseStopReentry   = true;" if expect_stop_re else "InpUseStopReentry   = false;"
     assert expected_flag in code
