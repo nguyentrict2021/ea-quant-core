@@ -1127,6 +1127,52 @@ def check_rf_anomaly(
     return True, "PASS"
 
 
+def verify_cell_df_has_mq5_with_set(
+    df: Any,
+    *,
+    df_name: str = "df",
+    rendered_mq5_in_cell: bool = False,
+    stage_label: str = "Cell",
+) -> Tuple[bool, str]:
+    """
+    Universal Tầng 1 Guard: Bất kỳ cell nào (không phân biệt tiêu đề Stage 3 / Stage 4 / Lab 4D...)
+    tạo DataFrame có cột tải `.set` (`Setting` / `Set_File` / link `.set`) thì BẮT BUỘC phải có
+    cột tải `.mq5` đi kèm (tự động có khi gọi `ea_core.ui.render_table(df)`).
+    """
+    if df is None or not isinstance(df, pd.DataFrame) or len(df) == 0:
+        return True, "skip"
+
+    cols = [str(c) for c in df.columns]
+    cols_l = [c.lower() for c in cols]
+
+    has_set_col = any(c in ("setting", "set_file", "set", "download_set", "mt5_set") for c in cols_l)
+    has_mq5_col = any(c in ("mq5_file", "mq5", "ea_mq5", "download_mq5") for c in cols_l)
+
+    has_set_val = False
+    has_mq5_val = False
+    # Quét nhanh tối đa 5 dòng đầu ở các cột object/string để phát hiện link `.set` / `.mq5`
+    sample = df.head(5)
+    for col in df.columns:
+        if pd.api.types.is_object_dtype(sample[col]) or pd.api.types.is_string_dtype(sample[col]):
+            joined = " ".join(str(x) for x in sample[col].dropna().tolist())
+            if ".set" in joined and ("download=" in joined or "<a " in joined or "data:text" in joined):
+                has_set_val = True
+            if ".mq5" in joined and ("download=" in joined or "<a " in joined or "data:text" in joined):
+                has_mq5_val = True
+
+    if not (has_set_col and has_set_val) and not has_set_val:
+        return True, "no_set_links"
+
+    if has_mq5_col or has_mq5_val or rendered_mq5_in_cell:
+        return True, "PASS"
+
+    return False, (
+        f"DataFrame `{df_name}` ({stage_label}) có cột tải `.set` nhưng THIẾU cột tải `.mq5` "
+        f"(và cell không gọi `ea_core.ui.render_table({df_name})` để tự động sinh cột `MQ5_File`)! "
+        f"Hãy thay `HTML({df_name}.to_html(...))` bằng `ea_core.ui.render_table({df_name}, title=...)`."
+    )
+
+
 def verify_trades_session_compliance(
     trades_df: Any,
     *,
@@ -1264,6 +1310,7 @@ def enable_changelog_guard(
         try:
             from . import ui as _eui
             _eui._RENDERED_TABLES_IN_CELL.clear()
+            _eui._RENDERED_MQ5_IN_CELL = False
         except Exception:
             pass
         if not enable_static_guard:
@@ -1361,6 +1408,39 @@ def enable_changelog_guard(
                         f"</div>"
                     ))
                     break
+
+            # TẦNG 1D — UNIVERSAL SET/MQ5 DOWNLOAD COLUMNS GUARD (chạy cho MỌI cell dù tiêu đề là Lab 4D, Stage 4 hay tên tùy ý!)
+            if "# skip set_mq5_guard" not in code:
+                try:
+                    from . import ui as _eui_mq5
+                    _ren_mq5_flag = bool(getattr(_eui_mq5, "_RENDERED_MQ5_IN_CELL", False))
+                except Exception:
+                    _ren_mq5_flag = False
+                for _vn, _val in list(ip.user_ns.items()):
+                    if _vn.startswith("_") or not isinstance(_val, pd.DataFrame) or len(_val) == 0:
+                        continue
+                    if prev_ids.get(_vn) == id(_val):
+                        continue
+                    _ok_u_mq5, _det_u_mq5 = verify_cell_df_has_mq5_with_set(
+                        _val, df_name=_vn, rendered_mq5_in_cell=_ren_mq5_flag, stage_label=eff_label
+                    )
+                    if not _ok_u_mq5:
+                        doc_sm = _VALIDATOR_FIX_DOCS["MISSING_SET_AND_MQ5_LINKS"]
+                        msg_sm = (
+                            f"⛔ [MISSING_SET_AND_MQ5_LINKS — {eff_label}] {_det_u_mq5}\n\n"
+                            f"📖 HƯỚNG DẪN SỬA NHANH:\n{doc_sm}"
+                        )
+                        display(HTML(
+                            f"<div style='margin:10px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+                            f"border-radius:6px;color:#ffa198;font-size:12.5px;font-family:Segoe UI,Arial,sans-serif;'>"
+                            f"<b style='color:#f85149;'>⛔ THIẾU CỘT DOWNLOAD .MQ5 ĐI KÈM .SET ({eff_label} — {_vn})</b><br>"
+                            f"{_det_u_mq5}"
+                            f"{_validator_doc_html(doc_sm)}"
+                            f"</div>"
+                        ))
+                        if strict:
+                            raise RuntimeError(msg_sm)
+                        break
 
         # TẦNG 2 — STAGE-SPECIFIC GUARDS (chỉ áp dụng cho các cell có # @title Stage 1..6)
         if stg_num is None and not stg_label:

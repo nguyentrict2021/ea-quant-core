@@ -248,3 +248,10 @@ def test_invariant_6_universal_guards_and_rf_anomaly():
     sig_bs = inspect.signature(cio.bootstrap_stage1)
     assert sig_bs.parameters["enable_guards"].default is True
     assert sig_bs.parameters["strict_guard"].default is True
+
+    # 6f. Tier 1D Universal Set/MQ5 Guard catches Lab 4D / Stage 4 .set-only DataFrames
+    df_lab4d = pd.DataFrame([{"Mode": "B3", "Setting": '<a download="B3.set" href="data:text/plain;base64,QQ==">.set</a>'}])
+    ok_u1, det_u1 = val.verify_cell_df_has_mq5_with_set(df_lab4d, df_name="df_lab4d", rendered_mq5_in_cell=False, stage_label="Lab 4D")
+    assert not ok_u1 and "THIẾU cột tải `.mq5`" in det_u1
+    ok_u2, _ = val.verify_cell_df_has_mq5_with_set(df_lab4d, df_name="df_lab4d", rendered_mq5_in_cell=True, stage_label="Lab 4D")
+    assert ok_u2

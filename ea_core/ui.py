@@ -21,6 +21,7 @@ from .validator import enable_changelog_guard  # noqa: F401
 
 _LAST_CHANGELOG_WRITE: Dict[str, Any] = {}
 _RENDERED_TABLES_IN_CELL: List[str] = []
+_RENDERED_MQ5_IN_CELL: bool = False
 
 
 def get_colab_notebook_name(default: str = "EA_Project.ipynb") -> str:
@@ -542,6 +543,9 @@ def render_table(
   {sub_div}
 </div>
 """
+    if ".mq5" in html:
+        global _RENDERED_MQ5_IN_CELL
+        _RENDERED_MQ5_IN_CELL = True
     if show_html:
         _RENDERED_TABLES_IN_CELL.append(tbl_id)
         display(HTML(html))
