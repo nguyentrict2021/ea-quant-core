@@ -241,3 +241,10 @@ def test_invariant_6_universal_guards_and_rf_anomaly():
     df_ok = pd.DataFrame([{"Variant": "G3_BASE", "RF": 3.45, "PF": 1.32, "Trades": 820}])
     ok_b, _ = val.check_rf_anomaly(df_ok)
     assert ok_b
+
+    # 6e. Legacy bootstrap_stage1() auto-enables Validator guards by default
+    import inspect
+    import ea_core.colab_io as cio
+    sig_bs = inspect.signature(cio.bootstrap_stage1)
+    assert sig_bs.parameters["enable_guards"].default is True
+    assert sig_bs.parameters["strict_guard"].default is True

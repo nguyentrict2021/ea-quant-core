@@ -549,13 +549,29 @@ def query_registry(ea_name=None, top_n=20, db_path=REGISTRY_DB):
         return pd.read_sql_query(q, con, params=args)
 
 
-def bootstrap_stage1(symbol="XAUUSD", start_date="2024-01-01", end_date="2026-12-31", force_reload=False, label="Stage 1 (GitHub)", check_github_updates=True):
-    """All-in-one Stage 1 initializer: mounts Drive safely, checks GitHub commit log, creates legacy bridge, loads ticks & initializes Registry."""
+def bootstrap_stage1(
+    symbol="XAUUSD",
+    start_date="2024-01-01",
+    end_date="2026-12-31",
+    force_reload=False,
+    label="Stage 1 (GitHub)",
+    check_github_updates=True,
+    enable_guards=True,
+    strict_guard=True,
+):
+    """All-in-one Stage 1 initializer: mounts Drive safely, checks GitHub commit log, enables Validator guards, loads ticks & initializes Registry."""
     global REGISTRY_DB
     ensure_drive_mounted("/content/drive")
 
     if check_github_updates:
         check_github_core_update()
+
+    if enable_guards:
+        try:
+            from . import validator as _val
+            _val.enable_changelog_guard(strict=strict_guard)
+        except Exception as _ge:
+            print(f"[WARN] Không bật được Validator Guard trong bootstrap_stage1: {_ge}", flush=True)
 
     if os.path.exists("/content"):
         with open("/content/_ea_data_core.py", "w", encoding="utf-8") as f:
@@ -658,6 +674,7 @@ def init_stage1(
         force_reload=force_reload,
         label=f"Stage 1 (GitHub ea_core v{CORE_VERSION})",
         check_github_updates=check_github_updates,
+        enable_guards=False,
     )
     dirs = init_project_dirs(ea_name, drive_root=drive_root, verbose=True)
     print(
