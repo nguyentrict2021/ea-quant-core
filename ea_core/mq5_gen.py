@@ -136,6 +136,144 @@ def detect_preset(params: Dict[str, Any], spec: Optional[Dict[str, Any]] = None)
 # ==============================================================================
 def _render_common_manage_block(tf_enum: str) -> str:
     return f"""//+------------------------------------------------------------------+
+//| TradingView-Style Active Position Box (Red SL + Green TP + RR)   |
+//+------------------------------------------------------------------+
+void EAQ_ClearTVPositionBox()
+{{
+   if(ObjectFind(0, "EAQ_OV_TV_ENTRY") >= 0 || ObjectFind(0, "EAQ_OV_TV_SL_BOX") >= 0 || ObjectFind(0, "EAQ_OV_TV_TP_BOX") >= 0)
+      ObjectsDeleteAll(0, "EAQ_OV_TV_");
+}}
+
+void EAQ_SetTVRect(const string name, const datetime t1, const double p1, const datetime t2, const double p2, const color clr)
+{{
+   if(ObjectFind(0, name) < 0)
+      ObjectCreate(0, name, OBJ_RECTANGLE, 0, t1, p1, t2, p2);
+   else
+   {{
+      ObjectMove(0, name, 0, t1, p1);
+      ObjectMove(0, name, 1, t2, p2);
+   }}
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+   ObjectSetInteger(0, name, OBJPROP_FILL, true);
+   ObjectSetInteger(0, name, OBJPROP_BACK, true);
+   ObjectSetInteger(0, name, OBJPROP_WIDTH, 1);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+}}
+
+void EAQ_SetTVLine(const string name, const datetime t1, const datetime t2, const double price, const color clr, const int width, const ENUM_LINE_STYLE style)
+{{
+   if(ObjectFind(0, name) < 0)
+      ObjectCreate(0, name, OBJ_TREND, 0, t1, price, t2, price);
+   else
+   {{
+      ObjectMove(0, name, 0, t1, price);
+      ObjectMove(0, name, 1, t2, price);
+   }}
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+   ObjectSetInteger(0, name, OBJPROP_WIDTH, width);
+   ObjectSetInteger(0, name, OBJPROP_STYLE, style);
+   ObjectSetInteger(0, name, OBJPROP_RAY_LEFT, false);
+   ObjectSetInteger(0, name, OBJPROP_RAY_RIGHT, false);
+   ObjectSetInteger(0, name, OBJPROP_BACK, false);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+}}
+
+void EAQ_SetTVLabel(const string name, const datetime tLbl, const double price, const string text, const color clr)
+{{
+   if(ObjectFind(0, name) < 0)
+      ObjectCreate(0, name, OBJ_TEXT, 0, tLbl, price);
+   else
+      ObjectMove(0, name, 0, tLbl, price);
+   ObjectSetString(0, name, OBJPROP_TEXT, text);
+   ObjectSetString(0, name, OBJPROP_FONT, "Consolas");
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, 9);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+   ObjectSetInteger(0, name, OBJPROP_ANCHOR, ANCHOR_LEFT);
+   ObjectSetInteger(0, name, OBJPROP_BACK, false);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+}}
+
+void EAQ_DrawTVPositionBox(
+   const ENUM_TIMEFRAMES tf,
+   const bool isBuy,
+   const datetime openTime,
+   const double entryPrice,
+   const double slPrice,
+   const double tpPrice,
+   const double riskDist,
+   const bool isBarCloseSL,
+   const bool isBEDone
+)
+{{
+   if(!InpDrawIndicators || !EAQ_IsVisualChart() || entryPrice <= 0.0)
+      return;
+
+   int sec = PeriodSeconds(tf);
+   if(sec < 60) sec = 60;
+   datetime curBar = iTime(_Symbol, tf, 0);
+   datetime t1 = (openTime > 0) ? openTime : curBar;
+   datetime t2a = curBar + sec * 8;
+   datetime t2b = t1 + sec * 14;
+   datetime t2  = (t2a > t2b) ? t2a : t2b;
+   datetime tLbl = t2 + sec;
+
+   string tfName = EnumToString(tf);
+   if(StringFind(tfName, "PERIOD_") == 0)
+      tfName = StringSubstr(tfName, 7);
+
+   // 1. Entry Dashed Line + Label (Cyan)
+   color clrEntry = C'0,206,209';
+   EAQ_SetTVLine("EAQ_OV_TV_ENTRY", t1, t2, entryPrice, clrEntry, 1, STYLE_DASH);
+   EAQ_SetTVLabel("EAQ_OV_TV_ENTRY_LBL", tLbl, entryPrice,
+                  StringFormat("ACT %s %s", isBuy ? "BUY" : "SELL", DoubleToString(entryPrice, _Digits)),
+                  clrEntry);
+
+   // 2. Red SL Risk Box + Solid Border + Label
+   if(slPrice > 0.0)
+   {{
+      color clrSLFill = isBEDone ? C'25,65,85' : C'85,22,28';
+      color clrSLLine = isBEDone ? C'77,208,225' : C'239,83,80';
+      EAQ_SetTVRect("EAQ_OV_TV_SL_BOX", t1, entryPrice, t2, slPrice, clrSLFill);
+      EAQ_SetTVLine("EAQ_OV_TV_SL_LINE", t1, t2, slPrice, clrSLLine, 2, STYLE_SOLID);
+      string slTxt = isBEDone
+                     ? StringFormat("BE SL %s", DoubleToString(slPrice, _Digits))
+                     : (isBarCloseSL
+                        ? StringFormat("%s-Close SL %s", tfName, DoubleToString(slPrice, _Digits))
+                        : StringFormat("SL %s", DoubleToString(slPrice, _Digits)));
+      EAQ_SetTVLabel("EAQ_OV_TV_SL_LBL", tLbl, slPrice, slTxt, clrSLLine);
+   }}
+   else
+   {{
+      ObjectDelete(0, "EAQ_OV_TV_SL_BOX");
+      ObjectDelete(0, "EAQ_OV_TV_SL_LINE");
+      ObjectDelete(0, "EAQ_OV_TV_SL_LBL");
+   }}
+
+   // 3. Green TP Reward Box + Solid Border + RR Label
+   if(tpPrice > 0.0)
+   {{
+      color clrTPFill = C'16,74,56';
+      color clrTPLine = C'38,166,154';
+      EAQ_SetTVRect("EAQ_OV_TV_TP_BOX", t1, entryPrice, t2, tpPrice, clrTPFill);
+      EAQ_SetTVLine("EAQ_OV_TV_TP_LINE", t1, t2, tpPrice, clrTPLine, 2, STYLE_SOLID);
+      double rrVal = (riskDist > 0.0) ? (MathAbs(tpPrice - entryPrice) / riskDist) : 0.0;
+      string tpTxt = (rrVal > 0.0)
+                     ? StringFormat("TP %s (+%.1fR)", DoubleToString(tpPrice, _Digits), rrVal)
+                     : StringFormat("TP %s", DoubleToString(tpPrice, _Digits));
+      EAQ_SetTVLabel("EAQ_OV_TV_TP_LBL", tLbl, tpPrice, tpTxt, clrTPLine);
+   }}
+   else
+   {{
+      ObjectDelete(0, "EAQ_OV_TV_TP_BOX");
+      ObjectDelete(0, "EAQ_OV_TV_TP_LINE");
+      ObjectDelete(0, "EAQ_OV_TV_TP_LBL");
+   }}
+}}
+
+//+------------------------------------------------------------------+
 //| Manage Open Position: FriClose + BarClose VirtSL + BE + Trailing |
 //| (Broker Hard Cap SL handles intrabar protection automatically)   |
 //+------------------------------------------------------------------+
@@ -146,6 +284,10 @@ void ManageOpenPosition(bool isNewBar)
    double openPrice = 0, curSL = 0, curTP = 0;
    static ulong s_beTicket = 0;
    static bool  s_beDone   = false;
+   static datetime s_lastTvDrawSec = 0;
+   static double   s_lastTvSL      = -1.0;
+   static double   s_lastTvTP      = -1.0;
+   static ulong    s_lastTvTicket  = 0;
 
    if(!EAQ_HasOpenPosition(_Symbol, InpMagicNumber, ticket, posType, openPrice, curSL, curTP))
    {{
@@ -153,7 +295,11 @@ void ManageOpenPosition(bool isNewBar)
       g_initRiskDist = 0.0;
       s_beTicket     = 0;
       s_beDone       = false;
+      s_lastTvTicket = 0;
+      s_lastTvSL     = -1.0;
+      s_lastTvTP     = -1.0;
       EAQ_DrawVirtSLLine("EAQ_OV_", 0.0, false);
+      EAQ_ClearTVPositionBox();
 
       // Process armed Stop/Limit Re-Entry after SL hit (1:1 Colab parity)
       if(InpUseStopReentry && g_reentryArmed)
@@ -223,8 +369,22 @@ void ManageOpenPosition(bool isNewBar)
       s_beDone   = false;
    }}
 
-   if(InpDrawIndicators)
-      EAQ_DrawVirtSLLine("EAQ_OV_", g_virtSL, true);
+   if(InpDrawIndicators && EAQ_IsVisualChart())
+   {{
+      bool isBarCloseSL = (InpSLOnBarClose && !InpUseStopReentry && !s_beDone && g_virtSL > 0.0);
+      double dispSL     = isBarCloseSL ? g_virtSL : curSL;
+      double dispRisk   = (g_initRiskDist > 0.0) ? g_initRiskDist : MathAbs(openPrice - dispSL);
+      datetime nowDraw  = TimeCurrent();
+      if(isNewBar || ticket != s_lastTvTicket || MathAbs(dispSL - s_lastTvSL) > _Point || MathAbs(curTP - s_lastTvTP) > _Point || nowDraw != s_lastTvDrawSec)
+      {{
+         datetime openTm = (datetime)PositionGetInteger(POSITION_TIME);
+         EAQ_DrawTVPositionBox({tf_enum}, (posType == POSITION_TYPE_BUY), openTm, openPrice, dispSL, curTP, dispRisk, isBarCloseSL, s_beDone);
+         s_lastTvTicket  = ticket;
+         s_lastTvSL      = dispSL;
+         s_lastTvTP      = curTP;
+         s_lastTvDrawSec = nowDraw;
+      }}
+   }}
 
    if(!EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin))
       return;
@@ -236,6 +396,7 @@ void ManageOpenPosition(bool isNewBar)
       EAQ_CancelAllPending(_Symbol, InpMagicNumber);
       g_reentryArmed = false;
       s_beDone       = false;
+      EAQ_ClearTVPositionBox();
       return;
    }}
 
@@ -248,6 +409,7 @@ void ManageOpenPosition(bool isNewBar)
          g_initRiskDist = 0.0;
          s_beDone       = false;
          EAQ_DrawVirtSLLine("EAQ_OV_", 0.0, false);
+         EAQ_ClearTVPositionBox();
          return;
       }}
    }}
