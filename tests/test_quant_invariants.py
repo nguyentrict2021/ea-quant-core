@@ -190,6 +190,7 @@ def test_invariant_4_mt5_stop_level_rejection():
         ("bbwidth_adx", {"InpBBPeriod": 20, "InpADXMin": 20.0}, False),
         ("vwap_ema_retest", {"InpEMAPeriod": 50}, False),
         ("supertrend_vwap", {"InpSTPeriod": 10}, False),
+        ("ema_trend_macd", {"InpEmaFast": 100, "InpEmaSlow": 200, "InpMacdFast": 12, "InpTpAtrMult": 6.0, "InpMinEmaGapAtr": 0.5}, False),
         ("hybrid", {"InpCustomPeriod": 14}, False),
     ],
 )
