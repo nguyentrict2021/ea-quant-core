@@ -144,10 +144,15 @@ void ManageOpenPosition(bool isNewBar)
    ulong ticket = 0;
    ENUM_POSITION_TYPE posType;
    double openPrice = 0, curSL = 0, curTP = 0;
+   static ulong s_beTicket = 0;
+   static bool  s_beDone   = false;
+
    if(!EAQ_HasOpenPosition(_Symbol, InpMagicNumber, ticket, posType, openPrice, curSL, curTP))
    {{
       g_virtSL       = 0.0;
       g_initRiskDist = 0.0;
+      s_beTicket     = 0;
+      s_beDone       = false;
       EAQ_DrawVirtSLLine("EAQ_OV_", 0.0, false);
 
       // Process armed Stop/Limit Re-Entry after SL hit (1:1 Colab parity)
@@ -212,6 +217,12 @@ void ManageOpenPosition(bool isNewBar)
       return;
    }}
 
+   if(ticket != s_beTicket)
+   {{
+      s_beTicket = ticket;
+      s_beDone   = false;
+   }}
+
    if(InpDrawIndicators)
       EAQ_DrawVirtSLLine("EAQ_OV_", g_virtSL, true);
 
@@ -224,16 +235,18 @@ void ManageOpenPosition(bool isNewBar)
       trade.PositionClose(ticket);
       EAQ_CancelAllPending(_Symbol, InpMagicNumber);
       g_reentryArmed = false;
+      s_beDone       = false;
       return;
    }}
 
-   // 2. Soft Virtual SL on Bar Close (ONLY inside isNewBar! Disabled when InpUseStopReentry=true)
-   if(InpSLOnBarClose && !InpUseStopReentry && isNewBar && g_virtSL > 0.0)
+   // 2. Soft Virtual SL on Bar Close (ONLY inside isNewBar, bypassed after BE/Trailing! 1:1 exec_numba.py)
+   if(InpSLOnBarClose && !InpUseStopReentry && isNewBar && !s_beDone && g_virtSL > 0.0)
    {{
       if(EAQ_CheckBarCloseVirtSL(trade, _Symbol, {tf_enum}, InpMagicNumber, g_virtSL, InpSessionStartMin, InpSessionEndMin))
       {{
          g_virtSL       = 0.0;
          g_initRiskDist = 0.0;
+         s_beDone       = false;
          EAQ_DrawVirtSLLine("EAQ_OV_", 0.0, false);
          return;
       }}
@@ -244,7 +257,7 @@ void ManageOpenPosition(bool isNewBar)
    double ask      = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
 
    // 3. Optional Break-Even (moves virtual SL & broker SL when profit >= BETriggerR)
-   if(InpBETriggerR > 0.0 && riskDist > 0.0)
+   if(InpBETriggerR > 0.0 && !s_beDone && riskDist > 0.0)
    {{
       double offset = InpBEOffsetPips * InpPipSize;
       if(posType == POSITION_TYPE_BUY && bid >= openPrice + riskDist * InpBETriggerR)
@@ -255,6 +268,7 @@ void ManageOpenPosition(bool isNewBar)
          {{
             if(trade.PositionModify(ticket, beSL, curTP)) curSL = beSL;
          }}
+         s_beDone = true;
       }}
       else if(posType == POSITION_TYPE_SELL && ask <= openPrice - riskDist * InpBETriggerR)
       {{
@@ -264,6 +278,7 @@ void ManageOpenPosition(bool isNewBar)
          {{
             if(trade.PositionModify(ticket, beSL, curTP)) curSL = beSL;
          }}
+         s_beDone = true;
       }}
    }}
 
@@ -279,7 +294,7 @@ void ManageOpenPosition(bool isNewBar)
          if(candSL >= openPrice && candSL >= curSL + tStep)
          {{
             if(g_virtSL < candSL) g_virtSL = candSL;
-            trade.PositionModify(ticket, candSL, curTP);
+            if(trade.PositionModify(ticket, candSL, curTP)) s_beDone = true;
          }}
       }}
       else if(posType == POSITION_TYPE_SELL && (openPrice - ask) >= tTrig)
@@ -288,7 +303,7 @@ void ManageOpenPosition(bool isNewBar)
          if(candSL <= openPrice && (curSL == 0.0 || candSL <= curSL - tStep))
          {{
             if(g_virtSL == 0.0 || g_virtSL > candSL) g_virtSL = candSL;
-            trade.PositionModify(ticket, candSL, curTP);
+            if(trade.PositionModify(ticket, candSL, curTP)) s_beDone = true;
          }}
       }}
    }}
@@ -1985,8 +2000,14 @@ def _gen_ema_trend_macd(ea_name: str, variant: str, symbol: str, tf_str: str, pa
     gap_atr   = float(_pget(params, ("InpMinEmaGapAtr", "MIN_EMA_GAP_ATR", "min_ema_gap_atr"), 0.5))
     warmup    = int(_pget(params, ("InpWarmupBars", "WARMUP_BARS", "warmup_bars"), 210))
 
-    # Match exact Colab simulate_bar_signals defaults (HardCap=$20, BE=1.5R/+1pip unless explicitly overridden via InpBETriggerR/InpHardSLCapUSD)
+    # Match exact Colab simulate_bar_signals defaults (HardCap=$20, BE=1.5R/+1pip, MinSL=$0 unless explicitly overridden)
     rp = dict(params)
+    # Remove colliding legacy lowercase keys so _pget always reads canonical defaults
+    for _k in list(rp.keys()):
+        if _k.lower() in ("inpmaxslusd", "max_sl_usd") and float(rp[_k]) <= 0.0:
+            rp.pop(_k, None)
+    if "InpMinSLUSD" not in rp and "MIN_SL_USD" not in rp and "min_sl_usd" not in rp:
+        rp["InpMinSLUSD"] = 0.0
     if "InpBETriggerR" not in rp and "BE_TRIGGER_R" not in rp and "be_trigger_r" not in rp:
         rp["InpBETriggerR"] = 1.5
     if "InpBEOffsetPips" not in rp and "BE_OFFSET_PIPS" not in rp and "be_offset_pips" not in rp:
@@ -2050,9 +2071,10 @@ int               hEmaSlow  = INVALID_HANDLE;
 int               hMacdFast = INVALID_HANDLE;
 int               hMacdSlow = INVALID_HANDLE;
 int               hMacdVis  = INVALID_HANDLE;
-datetime          g_lastBarTime  = 0;
-double            g_virtSL       = 0.0;
-double            g_initRiskDist = 0.0;
+datetime          g_lastBarTime    = 0;
+bool              g_pendingBarEval = false;
+double            g_virtSL         = 0.0;
+double            g_initRiskDist   = 0.0;
 
 //--- Backward-compatible MT5 Order Mode & StopLevel helpers (compiles on BOTH old & new RiskGuard.mqh)
 #ifndef EAQ_RISKGUARD_V2_PENDING
@@ -2287,11 +2309,18 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
 void OnTick()
 {{
    datetime barTime = iTime(_Symbol, {tf_enum}, 0);
-   bool isNewBar = (barTime != g_lastBarTime);
+   if(barTime != g_lastBarTime)
+   {{
+      g_lastBarTime    = barTime;
+      g_pendingBarEval = true;
+   }}
+   bool mktOpenNow = EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin);
+   bool friCutNow  = EAQ_IsFridayCutoff(InpFriCloseMin);
+   bool evalBarNow = (g_pendingBarEval && mktOpenNow && !friCutNow);
 
-   ManageOpenPosition(isNewBar);
+   ManageOpenPosition(evalBarNow);
 
-   if(!isNewBar)
+   if(!evalBarNow)
    {{
       static datetime s_lastLiveSec = 0;
       datetime nowSec = TimeCurrent();
@@ -2300,14 +2329,16 @@ void OnTick()
          s_lastLiveSec = nowSec;
          ulong tkL = 0; ENUM_POSITION_TYPE ptL = POSITION_TYPE_BUY; double opL = 0, slL = 0, tpL = 0;
          bool hasPosL = EAQ_HasOpenPosition(_Symbol, InpMagicNumber, tkL, ptL, opL, slL, tpL);
-         bool mktOKL  = EAQ_IsMarketTradeAllowed(_Symbol, InpSessionStartMin, InpSessionEndMin);
-         bool friCutL = EAQ_IsFridayCutoff(InpFriCloseMin);
-         g_dash.RefreshLive(friCutL ? "FRI_CUTOFF" : (mktOKL ? "LIVE" : "WKND_PAUSE"),
+         g_dash.RefreshLive(friCutNow ? "FRI_CUTOFF" : (mktOpenNow ? "LIVE" : "WKND_PAUSE"),
                             hasPosL ? ((ptL == POSITION_TYPE_BUY) ? "BUY" : "SELL") : "FLAT");
       }}
       return;
    }}
-   if(iBars(_Symbol, {tf_enum}) < MathMax(InpWarmupBars, InpEmaSlow + 60)) return;
+   if(iBars(_Symbol, {tf_enum}) < MathMax(InpWarmupBars, InpEmaSlow + 60))
+   {{
+      g_pendingBarEval = false;
+      return;
+   }}
 
    double eFastBuf[], eSlowBuf[];
    ArraySetAsSeries(eFastBuf, true);
@@ -2321,8 +2352,8 @@ void OnTick()
    double atr1 = EAQ_CalcSmaAtrClosed(_Symbol, {tf_enum}, InpAtrPeriod);
    if(atr1 <= 0.0) return;
 
-   // Latch g_lastBarTime only AFTER all indicator buffers succeed
-   g_lastBarTime = barTime;
+   // Clear pending_bar_eval only AFTER all indicator buffers succeed (1:1 exec_numba.py)
+   g_pendingBarEval = false;
 
    double c1    = iClose(_Symbol, {tf_enum}, 1);
    double e100  = eFastBuf[0];
