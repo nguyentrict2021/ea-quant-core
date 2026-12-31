@@ -191,6 +191,7 @@ def test_invariant_4_mt5_stop_level_rejection():
         ("vwap_ema_retest", {"InpEMAPeriod": 50}, False),
         ("supertrend_vwap", {"InpSTPeriod": 10}, False),
         ("ema_trend_macd", {"InpEmaFast": 100, "InpEmaSlow": 200, "InpMacdFast": 12, "InpTpAtrMult": 6.0, "InpMinEmaGapAtr": 0.5}, False),
+        ("ssl_hybrid", {"InpBaseLen": 60, "InpMulty": 0.2, "InpSLATRMult": 1.0, "InpMaxSLUSD": 12.0, "InpReverseOnSig": True, "InpFastExitNoSlope": True}, False),
         ("hybrid", {"InpCustomPeriod": 14}, False),
     ],
 )
