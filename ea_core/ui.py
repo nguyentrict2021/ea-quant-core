@@ -672,8 +672,11 @@ def append_stage_changelog(
                 chips = []
                 for mk in e["metrics"].keys():
                     if mk in prev_e["metrics"]:
-                        cur_val = float(e["metrics"][mk])
-                        old_val = float(prev_e["metrics"][mk])
+                        try:
+                            cur_val = float(e["metrics"][mk])
+                            old_val = float(prev_e["metrics"][mk])
+                        except (ValueError, TypeError):
+                            continue
                         dv = cur_val - old_val
                         if abs(dv) < 1e-9:
                             continue
