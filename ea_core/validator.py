@@ -2890,7 +2890,9 @@ def audit_stage2_trades(
             if tp > 0 and tp >= ep:
                 row_v.append(f"SELL_TP>=ENTRY({tp:.2f}>={ep:.2f})")
 
-        if tp_rr > 0 and sl > 0 and tp > 0 and abs(ep - sl) > 1e-4:
+        rsn_str = str(df.at[i, "Reason"]).upper() if "Reason" in df.columns else ""
+        sl_moved_be = rsn_str in ("BE", "TRAIL_SL") or (d == 1 and sl >= ep) or (d == -1 and sl <= ep)
+        if 0.0 < float(tp_rr) < 100.0 and (not sl_moved_be) and sl > 0 and tp > 0 and abs(ep - sl) > 1e-4:
             got_rr = abs(tp - ep) / abs(ep - sl)
             if abs(got_rr - float(tp_rr)) > 0.15:
                 row_v.append(f"RR_MISMATCH({got_rr:.2f} vs {tp_rr:.2f})")

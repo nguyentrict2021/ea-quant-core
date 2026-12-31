@@ -131,6 +131,7 @@ def simulate_bar_signals(
     swap_short_per_lot: float = 0.0,
     swap_triple_dow: int = 2,
     stop_level_usd: float = 0.0,
+    reverse_on_sig: bool = False,
 ):
     n_ticks = len(times_ms)
     n_bars = len(bar_open_ms)
@@ -338,6 +339,39 @@ def simulate_bar_signals(
                         t_tp[trade_count] = pos_tp
                         t_close_p[trade_count] = close_p
                         t_reason[trade_count] = 7
+                        t_profit[trade_count] = pnl
+                        t_bal[trade_count] = balance
+                    trade_count += 1
+                    pos_dir = 0
+                    pos_be_done = False
+                    pos_trail_active = False
+                    pos_swap = 0.0
+
+            # 2a-bis. Optional Reverse/Close on Opposite Signal (open BUY closes SELL, open SELL closes BUY)
+            if reverse_on_sig and pos_dir != 0 and is_in_session(ts, session_start_min, session_end_min):
+                opp_sig = bar_sig[b - 1]
+                if opp_sig != 0 and opp_sig == -pos_dir:
+                    close_p = bid if pos_dir == 1 else ask
+                    pnl = (close_p - pos_entry) * pos_dir * pos_lot * contract_size - (pos_lot * commission_per_lot) + pos_swap
+                    balance += pnl
+                    daily_pnl += pnl
+                    if daily_loss_limit > 0.0 and daily_pnl <= -daily_loss_limit:
+                        daily_paused = True
+                    if pnl > 0.0:
+                        gross_profit += pnl
+                        wins += 1
+                    else:
+                        gross_loss += -pnl
+                    if record_trades and trade_count < max_trades:
+                        t_open_ms[trade_count] = pos_open_ms
+                        t_close_ms[trade_count] = ts
+                        t_dir[trade_count] = pos_dir
+                        t_vol[trade_count] = pos_lot
+                        t_open_p[trade_count] = pos_entry
+                        t_sl[trade_count] = pos_sl
+                        t_tp[trade_count] = pos_tp
+                        t_close_p[trade_count] = close_p
+                        t_reason[trade_count] = 3
                         t_profit[trade_count] = pnl
                         t_bal[trade_count] = balance
                     trade_count += 1

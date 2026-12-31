@@ -407,3 +407,53 @@ def test_invariant_8_bb_early_exit_stop_reentry():
     assert len(mid) == 30 and np.isfinite(up[-1]) and up[-1] > mid[-1] > lo[-1]
 
 
+def test_invariant_9_reverse_on_sig_and_stage2_audit_no_tp():
+    """
+    INVARIANT 9 (Reverse on Opposite Signal + Stage 2 Audit with No Fixed TP):
+      - `reverse_on_sig=True` closes BUY (Reason='SIG_EXIT') and opens SELL on the same in-session tick.
+      - `audit_stage2_trades` passes cleanly with tp_rr=0.0 and tp_rr=1000.0 (no false RR_MISMATCH or OVERLAP_TRADE).
+    """
+    import ea_core.exec_numba as exn
+    import ea_core.validator as val
+
+    base_ms = int(pd.Timestamp("2026-01-07 08:00:00").value // 1_000_000)
+    n_bars = 45
+    bar_open_ms = base_ms + np.arange(n_bars, dtype=np.int64) * 300_000
+    bar_closes = np.full(n_bars, 2000.0, dtype=np.float64)
+    bar_closes[36:] = 2005.0
+    times_ms = bar_open_ms.copy()
+    bids = bar_closes.copy()
+    asks = bar_closes + 0.10
+    bar_first = exn.compute_bar_first_ticks(times_ms, bar_open_ms)
+
+    bar_sig = np.zeros(n_bars, dtype=np.int8)
+    bar_sl = np.full(n_bars, np.nan, dtype=np.float64)
+    # Closed bar 32 -> BUY opens on bar 33 @ 2000.10
+    bar_sig[32] = 1
+    bar_sl[32] = 1990.0
+    # Closed bar 37 -> SELL closes BUY (SIG_EXIT @ 2005.00) and opens SELL on bar 38 @ 2005.00
+    bar_sig[37] = -1
+    bar_sl[37] = 2015.0
+
+    res = exn.simulate_bar_signals(
+        times_ms, bids, asks, bar_open_ms, bar_closes, bar_first, bar_sig, bar_sl,
+        tp_rr=1000.0, min_sl_usd=0.0, max_sl_usd=0.0, be_trigger_r=0.0,
+        session_start_min=65, session_end_min=1435, warmup_bars=30,
+        sl_on_bar_close=True, hard_sl_cap_usd=20.0, fri_close_min=1320,
+        record_trades=True, reverse_on_sig=True,
+    )
+    df_tr = exn.sim_result_to_trades_df(res)
+    assert len(df_tr) == 2
+    assert df_tr.loc[0, "Type"] == "buy" and df_tr.loc[0, "Reason"] == "SIG_EXIT"
+    assert df_tr.loc[1, "Type"] == "sell"
+    assert df_tr.loc[0, "Close_Time"] == df_tr.loc[1, "Open_Time"]
+
+    # Stage 2 audit must PASS with tp_rr=1000.0 (signal-exit mode) and no false OVERLAP_TRADE
+    aud = val.audit_stage2_trades(
+        df_tr, bar_open_ms, bar_closes, bar_closes + 1.0, bar_closes - 1.0, bar_closes,
+        tp_rr=1000.0, strict=True, show_html=False, max_sample_charts=0,
+    )
+    assert aud["passed"] is True and len(aud.get("violations", [])) == 0
+
+
+
