@@ -472,4 +472,34 @@ def test_invariant_9_reverse_on_sig_and_stage2_audit_no_tp():
     assert df_tr2.loc[0, "Close_Time"] < df_tr2.loc[1, "Open_Time"]
 
 
+def test_invariant_10_preflight_multi_asset_forex():
+    """
+    INVARIANT 10 (Multi-Asset Preflight Check — Forex / JPY / Metals / Crypto):
+      - `preflight_check` must pass for AUDCAD (0.84..1.00), EURUSD (1.02..1.18),
+        USDJPY (135..160), XAUUSD (2000..4500), and BTCUSD (40000..100000).
+      - Must still reject corrupted constant-price arrays.
+    """
+    import ea_core.colab_io as cio
+
+    n = 2000
+    t_ms = 1704067200000 + np.arange(n, dtype=np.int64) * 1000
+
+    for sym, lo, hi, sp in [
+        ("AUDCAD", 0.84, 1.00, 0.00018),
+        ("EURUSD", 1.02, 1.18, 0.00012),
+        ("USDJPY", 135.0, 160.0, 0.015),
+        ("XAUUSD", 2000.0, 4500.0, 0.25),
+        ("BTCUSD", 40000.0, 100000.0, 25.0),
+    ]:
+        b = np.linspace(lo, hi, n, dtype=np.float64)
+        a = b + sp
+        cio.preflight_check(t_ms, b, a, label=sym)
+
+    # Constant price must still fail
+    b_flat = np.full(n, 0.90, dtype=np.float64)
+    with pytest.raises(AssertionError):
+        cio.preflight_check(t_ms, b_flat, b_flat + 0.0001, label="FLAT_BAD")
+
+
+
 

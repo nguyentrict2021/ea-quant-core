@@ -113,16 +113,24 @@ def preflight_check(times_ms, bids, asks, label="Stage"):
     neg_jumps = int(np.sum(times_ms[1:] < times_ms[:-1]))
     assert neg_jumps == 0, f"[{label}] CRITICAL: times_ms NOT monotonic ({neg_jumps:,} backward jumps)!"
     b_min, b_max = float(bids.min()), float(bids.max())
+    b_mid = 0.5 * (b_min + b_max)
     sp = asks[::500] - bids[::500]
     med_sp = float(np.median(sp))
     ok_sp = float((sp >= -1e-6).mean() * 100.0)
-    assert b_max - b_min > 50.0, f"[{label}] CRITICAL: Bid range too small ({b_min:.2f}..{b_max:.2f})!"
-    assert 0.0 <= med_sp <= 5.0 and ok_sp >= 98.0, f"[{label}] CRITICAL: Invalid spread (med=${med_sp:.2f}, ask>=bid={ok_sp:.1f}%)!"
+    rel_rng = (b_max - b_min) / max(abs(b_mid), 1e-9)
+    max_sp = max(0.05, abs(b_mid) * 0.02)
+    prec = 5 if b_mid < 20.0 else (3 if b_mid < 500.0 else 2)
+    assert b_min > 0.0 and (b_max - b_min) > 0.0 and rel_rng > 1e-4, (
+        f"[{label}] CRITICAL: Bid range too small ({b_min:.{prec}f}..{b_max:.{prec}f}, rel={rel_rng*100:.4f}%)!"
+    )
+    assert 0.0 <= med_sp <= max_sp and ok_sp >= 98.0, (
+        f"[{label}] CRITICAL: Invalid spread (med={med_sp:.{prec}f} > max={max_sp:.{prec}f}, ask>=bid={ok_sp:.1f}%)!"
+    )
     t0 = pd.to_datetime(int(times_ms[0]), unit="ms")
     t1 = pd.to_datetime(int(times_ms[-1]), unit="ms")
     print(
         f"[PREFLIGHT OK | {label}] Core v{CORE_VERSION} | Ticks={len(times_ms):,} | Range={t0} -> {t1} | "
-        f"Bid={b_min:.2f}..{b_max:.2f} | MedSpread=${med_sp:.2f} (ask>=bid {ok_sp:.2f}%) | "
+        f"Bid={b_min:.{prec}f}..{b_max:.{prec}f} | MedSpread={med_sp:.{prec}f} (ask>=bid {ok_sp:.2f}%) | "
         f"RAM={(times_ms.nbytes + bids.nbytes + asks.nbytes) / 1e9:.2f} GB",
         flush=True,
     )
@@ -301,21 +309,25 @@ def _detect_mt5t_layout(sample_path):
             med_sp = float(np.median(sp))
             pos_sp = float((sp >= -1e-6).mean())
             b_rng = float(b.max() - b.min())
+            b_mid = float(np.median(b)) if len(b) > 0 else 0.0
+            max_sp_d = max(0.05, abs(b_mid) * 0.02)
             score = 0
             if 1.0 <= span_h <= 25.0:
                 score += 40
             if mono >= 0.9999:
                 score += 30
-            if 0.0 <= med_sp <= 2.5 and pos_sp >= 0.99:
+            if 0.0 <= med_sp <= max_sp_d and pos_sp >= 0.99:
                 score += 20
-            if 1.0 <= b_rng <= 500.0 and b.min() > 500.0:
+            if b_mid > 0.0 and b_rng > 0.0 and (b_rng / b_mid) <= 0.50:
                 score += 10
             if score > best_score:
                 best_score, best_layout = score, lay
         t, b, a = _decode_32(raw, best_layout)
+        _bm = float(np.median(b)) if len(b) > 0 else 100.0
+        _pr = 5 if _bm < 20.0 else (3 if _bm < 500.0 else 2)
         print(
             f"[MT5T Auto-Detect] Sample={os.path.basename(sample_path)} | Header=32B | "
-            f"Layout={best_layout} (score={best_score}/100) | Bid={b.min():.2f}..{b.max():.2f} | MedSpread=${np.median(a-b):.2f}",
+            f"Layout={best_layout} (score={best_score}/100) | Bid={b.min():.{_pr}f}..{b.max():.{_pr}f} | MedSpread={np.median(a-b):.{_pr}f}",
             flush=True,
         )
         assert best_score >= 80, f"Cannot verify MT5T 32B layout (best={best_layout}, score={best_score})!"
@@ -412,7 +424,9 @@ def load_stage1_ticks(symbol="XAUUSD", start_date="2024-01-01", end_date="2026-1
         t0 = time.time()
         z = np.load(ssd_path)
         res = (z["times_ms"], z["bids"], z["asks"])
-        if not np.any(res[0][1:] < res[0][:-1]) and (float(res[1].max() - res[1].min()) > 50.0):
+        _bmin_c, _bmax_c = float(res[1].min()), float(res[1].max())
+        _bmid_c = max(0.5 * (_bmin_c + _bmax_c), 1e-9)
+        if not np.any(res[0][1:] < res[0][:-1]) and _bmin_c > 0.0 and ((_bmax_c - _bmin_c) / _bmid_c > 1e-4):
             _RAM_CACHE[cache_key] = res
             print(f"[Tier 2 SSD] Loaded {len(res[0]):,} ticks from {ssd_path} in {time.time()-t0:.2f}s", flush=True)
             return res
