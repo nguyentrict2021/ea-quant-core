@@ -455,5 +455,20 @@ def test_invariant_9_reverse_on_sig_and_stage2_audit_no_tp():
     )
     assert aud["passed"] is True and len(aud.get("violations", [])) == 0
 
+    # Separate bar_exit_sig: closes BUY early at bar 35 (SIG_EXIT) WITHOUT opening SELL until filtered bar_sig fires at bar 38
+    exit_sig = np.zeros(n_bars, dtype=np.int8)
+    exit_sig[34] = -1  # fast bearish flip on bar 34 -> closes BUY on bar 35
+    res2 = exn.simulate_bar_signals(
+        times_ms, bids, asks, bar_open_ms, bar_closes, bar_first, bar_sig, bar_sl,
+        tp_rr=1000.0, min_sl_usd=0.0, max_sl_usd=0.0, be_trigger_r=0.0,
+        session_start_min=65, session_end_min=1435, warmup_bars=30,
+        sl_on_bar_close=True, hard_sl_cap_usd=20.0, fri_close_min=1320,
+        record_trades=True, reverse_on_sig=True, bar_exit_sig=exit_sig,
+    )
+    df_tr2 = exn.sim_result_to_trades_df(res2)
+    assert len(df_tr2) == 2
+    assert df_tr2.loc[0, "Reason"] == "SIG_EXIT"
+    assert df_tr2.loc[0, "Close_Time"] < df_tr2.loc[1, "Open_Time"]
+
 
 

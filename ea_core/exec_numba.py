@@ -132,6 +132,7 @@ def simulate_bar_signals(
     swap_triple_dow: int = 2,
     stop_level_usd: float = 0.0,
     reverse_on_sig: bool = False,
+    bar_exit_sig=None,
 ):
     n_ticks = len(times_ms)
     n_bars = len(bar_open_ms)
@@ -348,8 +349,11 @@ def simulate_bar_signals(
                     pos_swap = 0.0
 
             # 2a-bis. Optional Reverse/Close on Opposite Signal (open BUY closes SELL, open SELL closes BUY)
-            if reverse_on_sig and pos_dir != 0 and is_in_session(ts, session_start_min, session_end_min):
-                opp_sig = bar_sig[b - 1]
+            if (reverse_on_sig or (bar_exit_sig is not None)) and pos_dir != 0 and is_in_session(ts, session_start_min, session_end_min):
+                if bar_exit_sig is not None:
+                    opp_sig = bar_exit_sig[b - 1]
+                else:
+                    opp_sig = bar_sig[b - 1]
                 if opp_sig != 0 and opp_sig == -pos_dir:
                     close_p = bid if pos_dir == 1 else ask
                     pnl = (close_p - pos_entry) * pos_dir * pos_lot * contract_size - (pos_lot * commission_per_lot) + pos_swap
