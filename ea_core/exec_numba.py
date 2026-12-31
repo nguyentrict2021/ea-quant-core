@@ -473,6 +473,9 @@ def simulate_stop_reentry(
     swap_long_per_lot: float = 0.0,
     swap_short_per_lot: float = 0.0,
     swap_triple_dow: int = 2,
+    bb_upper=None,
+    bb_lower=None,
+    bb_exit_mode: int = 1,
 ):
     """
     Realistic full-tick MT5 Execution & Re-Entry Engine (Market / Stop / Limit).
@@ -482,6 +485,12 @@ def simulate_stop_reentry(
       - entry_mode=1 (STOP):   Buy Stop / Sell Stop (ask + entry_offset_usd / bid - entry_offset_usd)
       - entry_mode=2 (LIMIT):  Buy Limit / Sell Limit (ask - entry_offset_usd / bid + entry_offset_usd)
       - reentry_mode=1 (STOP) or 2 (LIMIT) after SL hit (with reentry_delay_ms)
+    Optional intrabar Bollinger Band early exit (active only when `bb_upper` and `bb_lower` are provided
+    and `bb_exit_mode > 0`, always reading closed bar `b - 1` for Zero Look-Ahead):
+      - bb_exit_mode=0: Disabled
+      - bb_exit_mode=1 (default when bands passed): Early TP on target band (BUY: bid >= bb_upper[b-1], SELL: ask <= bb_lower[b-1])
+      - bb_exit_mode=2: Early Exit on opposite band (BUY: bid <= bb_lower[b-1], SELL: ask >= bb_upper[b-1])
+      - bb_exit_mode=3: Early Exit on either band (upper OR lower)
     Enforces MT5 SYMBOL_TRADE_STOPS_LEVEL (stop_level_usd), commission_usd,
     overnight swap (swap_long/short_per_lot with 3x Wednesday rollover),
     strict Session Lock (01:05–23:55 Mon–Fri) + Friday Close on EVERY tick,
@@ -800,6 +809,36 @@ def simulate_stop_reentry(
                     in_pos = False
                     pos_swap = 0.0
                     has_pend = False
+
+                elif (bb_upper is not None) and (bb_lower is not None) and (bb_exit_mode > 0):
+                    bb_up_v = bb_upper[b - 1]
+                    bb_lo_v = bb_lower[b - 1]
+                    hit_bb_early = False
+                    if (not np.isnan(bb_up_v)) and (not np.isnan(bb_lo_v)):
+                        if bb_exit_mode == 1:
+                            hit_bb_early = (bid >= bb_up_v) if pos_dir == 1 else (ask <= bb_lo_v)
+                        elif bb_exit_mode == 2:
+                            hit_bb_early = (bid <= bb_lo_v) if pos_dir == 1 else (ask >= bb_up_v)
+                        elif bb_exit_mode == 3:
+                            hit_bb_early = (bid >= bb_up_v or bid <= bb_lo_v) if pos_dir == 1 else (ask <= bb_lo_v or ask >= bb_up_v)
+                    if hit_bb_early:
+                        exit_p = bid if pos_dir == 1 else ask
+                        pnl = (exit_p - pos_entry) * pos_dir * fixed_lot * contract_size - commission_usd + pos_swap
+                        bal += pnl
+                        daily_pnl += pnl
+                        if pnl > 0.0:
+                            gross_profit += pnl
+                            n_wins += 1
+                        else:
+                            gross_loss += -pnl
+                        n_trades += 1
+                        if bal > peak:
+                            peak = bal
+                        if peak - bal > max_dd:
+                            max_dd = peak - bal
+                        in_pos = False
+                        pos_swap = 0.0
+                        has_pend = False
 
             elif has_pend and tk_in_sess and (t_ms >= pend_ready_ms):
                 if pend_mode == 1:  # STOP trigger (BuyStop: ask >= pend_price, SellStop: bid <= pend_price)

@@ -351,3 +351,59 @@ def test_invariant_7_stage6_unified_core_and_schema_guard(tmp_path):
     )
     assert os.path.isfile(out_png) and os.path.getsize(out_png) > 15_000
 
+
+def test_invariant_8_bb_early_exit_stop_reentry():
+    """
+    INVARIANT 8 (BB Upper/Lower Intrabar Early Exit in simulate_stop_reentry):
+      - Default bb_upper=None, bb_lower=None preserves 100% backward compatibility.
+      - Mode 1 closes BUY intrabar when bid >= bb_upper[b-1] BEFORE TP is reached.
+      - Uses closed bar b-1 (Zero Look-Ahead) and respects Session Lock.
+    """
+    import ea_core.exec_numba as exn
+    import ea_core.indicators as ind
+
+    # 10 bars on Wednesday 2026-01-07 10:00 UTC (inside 01:05-23:55 session), 3 ticks per bar
+    base_ms = int(pd.Timestamp("2026-01-07 10:00:00").value // 1_000_000)
+    n_bars = 10
+    bar_open_ms = base_ms + np.arange(n_bars, dtype=np.int64) * 300_000
+    times_list, bids_list, asks_list = [], [], []
+    for b in range(n_bars):
+        for k in range(3):
+            times_list.append(bar_open_ms[b] + k * 60_000)
+            px = 2000.0 + (4.0 if (b == 3 and k == 1) else 0.0)
+            bids_list.append(px)
+            asks_list.append(px + 0.10)
+    times_ms = np.array(times_list, dtype=np.int64)
+    bids = np.array(bids_list, dtype=np.float64)
+    asks = np.array(asks_list, dtype=np.float64)
+    bar_first = exn.compute_bar_first_ticks(times_ms, bar_open_ms)
+
+    # Signal BUY on closed bar 1 -> opens on bar 2 @ ask=2000.10, SL=1999.10, TP=2030.10 (far away)
+    bar_sig = np.zeros(n_bars, dtype=np.int8)
+    bar_sl = np.full(n_bars, np.nan, dtype=np.float64)
+    bar_sig[1] = 1
+    bar_sl[1] = 10.0  # tp = 2000.10 + 10*3 = 2030.10
+
+    # Without BB -> position never hits SL(1999.10) or TP(2030.10) -> 0 closed trades
+    r_off = exn.simulate_stop_reentry(
+        times_ms, bids, asks, bar_open_ms, bar_first, bar_sig, bar_sl,
+        tp_rr=3.0, sl_tight_usd=1.0, reentry_dist=1.0, reentry_delay_ms=1000, commission_usd=0.0,
+    )
+    assert int(r_off[4]) == 0
+
+    # With BB: closed bar 2 has bb_upper[2] = 2003.50 -> on bar 3 tick 1 (bid=2004.00 >= 2003.50), BUY closes early with profit!
+    bb_up = np.full(n_bars, 2003.50, dtype=np.float64)
+    bb_lo = np.full(n_bars, 1995.00, dtype=np.float64)
+    r_bb = exn.simulate_stop_reentry(
+        times_ms, bids, asks, bar_open_ms, bar_first, bar_sig, bar_sl,
+        tp_rr=3.0, sl_tight_usd=1.0, reentry_dist=1.0, reentry_delay_ms=1000, commission_usd=0.0,
+        bb_upper=bb_up, bb_lower=bb_lo, bb_exit_mode=1,
+    )
+    assert int(r_bb[4]) == 1
+    assert abs(float(r_bb[0]) - (2004.00 - 2000.10) * 1.0) < 1e-6
+
+    # Confirm ind.calc_bbands returns (mid, upper, lower)
+    mid, up, lo = ind.calc_bbands(np.linspace(2000.0, 2020.0, 30), period=20, mult=2.0)
+    assert len(mid) == 30 and np.isfinite(up[-1]) and up[-1] > mid[-1] > lo[-1]
+
+
