@@ -1323,6 +1323,15 @@ def run_stage6_standard(
         show_html=True,
     )
 
+    ns["res_s6"] = res_s6
+    ns["trades_s6"] = trades_s6
+    val_tbl_html = ""
+    if run_validator:
+        _vdf = val.check_pipeline(ns)
+        ns["val_df"] = _vdf
+        if hasattr(_vdf, "attrs"):
+            val_tbl_html = str(_vdf.attrs.get("table_html") or "")
+
     eui.append_stage_changelog(
         project_notebook=proj_nb,
         stage_num=6,
@@ -1338,7 +1347,7 @@ def run_stage6_standard(
             "HTML_FILE": str(html_path),
             "PDF_FILE": str(pdf_path),
         },
-        result_table_html=table_html,
+        result_table_html=table_html + val_tbl_html,
         summary_metrics={
             "Net_USD": round(float(m_s6.get("Net_Profit", trades_s6["PnL"].sum())), 2),
             "Max_DD": round(float(m_s6.get("Max_DD", 0.0)), 2),
@@ -1347,11 +1356,6 @@ def run_stage6_standard(
             "Trades": int(m_s6.get("Trades", len(trades_s6))),
         },
     )
-
-    ns["res_s6"] = res_s6
-    ns["trades_s6"] = trades_s6
-    if run_validator:
-        ns["val_df"] = val.check_pipeline(ns)
 
     return res_s6
 

@@ -2635,7 +2635,7 @@ def check_pipeline(
     if render_ui:
         try:
             from . import ui
-            ui.render_table(
+            _val_tbl_html = ui.render_table(
                 df,
                 title=f"🔎 PIPELINE VALIDATOR — {ea_name}",
                 subtitle=f"Kết luận: <b>{verdict}</b> | Chuẩn hiện hành: {total} mục (ea_core.validator)",
@@ -2643,6 +2643,7 @@ def check_pipeline(
                 center_cols=["Bắt buộc"],
                 wrap_cols=["Chi tiết", "Gợi ý"],
             )
+            df.attrs["table_html"] = _val_tbl_html or ""
         except Exception:
             print(f"=== PIPELINE VALIDATOR [{ea_name}]: {verdict} ===")
             print(df.to_string(index=False))
