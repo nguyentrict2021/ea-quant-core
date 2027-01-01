@@ -3234,7 +3234,7 @@ input double          InpMaxSLUSD         = {max_sl_usd:.2f};  // 0 = Basket Equ
 input bool            InpShowDashboard    = true;
 input bool            InpShowChartLevels  = true;
 
-CEAQTrade        trade;
+CEAQTrade        g_trade;
 CEAQProDashboard g_dash;
 
 bool   g_cycleActive  = false;
@@ -3244,7 +3244,6 @@ int    g_buyLv        = 0;
 int    g_sellLv       = 0;
 double g_lastBuyOpen  = 0.0;
 double g_lastSellOpen = 0.0;
-int    g_lastTickMs   = 0;
 
 //+------------------------------------------------------------------+
 //| Helpers: Count & Close All Positions of this EA                  |
@@ -3286,7 +3285,7 @@ bool EAQ_CloseAllCyclePositions()
       if(ticket == 0) continue;
       if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
       if(PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
-      if(!trade.PositionClose(ticket))
+      if(!g_trade.PositionClose(ticket))
          allClosed = false;
    }}
    return allClosed;
@@ -3311,8 +3310,8 @@ bool EAQ_StartNewCycle()
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double lot = EAQ_NormalizeLot(InpInitLot);
    string cmt = StringFormat("GH_C%d_INIT", g_cycleId + 1);
-   bool okB = trade.Buy(lot, _Symbol, ask, 0.0, 0.0, cmt);
-   bool okS = trade.Sell(lot, _Symbol, bid, 0.0, 0.0, cmt);
+   bool okB = g_trade.Buy(lot, _Symbol, ask, 0.0, 0.0, cmt);
+   bool okS = g_trade.Sell(lot, _Symbol, bid, 0.0, 0.0, cmt);
    if(okB && okS)
    {{
       g_cycleId++;
@@ -3354,23 +3353,32 @@ void EAQ_UpdateDashboard()
    double eq   = AccountInfoDouble(ACCOUNT_EQUITY);
    double bal  = AccountInfoDouble(ACCOUNT_BALANCE);
    double diff = g_cycleActive ? (eq - g_equityA) : 0.0;
-   bool inSess = EAQ_IsInSession(TimeCurrent(), InpStartMin, InpEndMin);
-   string sessTxt = inSess ? "IN SESSION" : "LOCKED";
-   string stTxt   = StringFormat("Cycle #%d | B:%d S:%d | dEq: %+.2f / %.2f$", g_cycleId, g_buyLv, g_sellLv, diff, InpTargetProfitUSD);
+   bool inSess = EAQ_IsMarketTradeAllowed(_Symbol, InpStartMin, InpEndMin);
+   string stateStr  = inSess ? StringFormat("ACTIVE | Cycle #%d", g_cycleId) : "SESSION LOCKED";
+   string configStr = StringFormat("Step=%.5f | Lot=%.2f+%.2f | TP=$%.2f | MaxLv=%d",
+                                   InpGridStep, InpInitLot, InpLotInc, InpTargetProfitUSD, InpMaxLevels);
+   string posStr    = StringFormat("B:%d S:%d | dEq=%+.2f / $%.2f", g_buyLv, g_sellLv, diff, InpTargetProfitUSD);
+   string lastStr   = StringFormat("EqA=$%.2f | Bal=$%.2f | Eq=$%.2f", g_equityA, bal, eq);
    g_dash.Update(
-      0.0, InpMagic, InpEAName, InpVariant,
-      _Symbol, EnumToString(InpTimeframe),
-      inSess, sessTxt,
-      g_cycleActive, StringFormat("BuyLv %d (%.5f)", g_buyLv, g_lastBuyOpen),
-      g_cycleActive, StringFormat("SellLv %d (%.5f)", g_sellLv, g_lastSellOpen),
-      StringFormat("Step %.5f", InpGridStep),
-      StringFormat("EqA %.2f", g_equityA),
-      (diff >= 0.0), stTxt,
-      true, StringFormat("Target $%.2f", InpTargetProfitUSD),
-      true, StringFormat("Lot %.2f+%.2f", InpInitLot, InpLotInc),
-      StringFormat("Bal $%.2f", bal),
-      StringFormat("Eq $%.2f", eq),
-      eq - bal, 0.0, 0.0, 0.0, ""
+      InpInitLot, InpMagic,
+      stateStr, configStr,
+      "BUY GRID",
+      StringFormat("Level: %d (Last=%.5f)", g_buyLv, g_lastBuyOpen), g_cycleActive,
+      StringFormat("Next BUY <= %.5f", g_lastBuyOpen - InpGridStep), g_cycleActive,
+      StringFormat("Next Lot: %.2f", EAQ_NormalizeLot(InpInitLot + g_buyLv * InpLotInc)), true,
+      StringFormat("dEq: %+.2f$", diff),
+      "SELL GRID",
+      StringFormat("Level: %d (Last=%.5f)", g_sellLv, g_lastSellOpen), g_cycleActive,
+      StringFormat("Next SELL >= %.5f", g_lastSellOpen + InpGridStep), g_cycleActive,
+      StringFormat("Next Lot: %.2f", EAQ_NormalizeLot(InpInitLot + g_sellLv * InpLotInc)), true,
+      StringFormat("Target: +$%.2f", InpTargetProfitUSD),
+      StringFormat("Session: %s (%02d:%02d-%02d:%02d)", inSess ? "OPEN" : "LOCK", InpStartMin / 60, InpStartMin % 60, InpEndMin / 60, InpEndMin % 60),
+      StringFormat("EqA: $%.2f | Float: %+.2f$", g_equityA, eq - bal),
+      eq - bal,
+      InpMaxSLUSD,
+      posStr,
+      lastStr,
+      0.0
    );
 }}
 
@@ -3379,15 +3387,22 @@ void EAQ_UpdateDashboard()
 //+------------------------------------------------------------------+
 int OnInit()
 {{
-   trade.SetExpertMagicNumber(InpMagic);
-   trade.ConfigureGuard(
-      InpStartMin, InpEndMin,
-      false,          // Basket equity exit (not single-order bar-close SL)
-      InpMaxSLUSD,    // Hard SL Cap USD (0 = disabled for grid)
-      false           // Do not require SL on grid legs
+   g_trade.SetExpertMagicNumber(InpMagic);
+   g_trade.ConfigureGuard(
+      InpMaxSLUSD,    // maxSlUsd (0 = basket equity exit only)
+      false,          // slOnBarClose
+      InpTimeframe,   // tf
+      InpStartMin,    // sessStartMin (01:05)
+      InpEndMin,      // sessEndMin   (23:55)
+      1320,           // friCloseMin
+      10,             // barCloseTolSec
+      false           // strictStop (grid basket mode)
    );
-   if(InpShowDashboard)
-      g_dash.Init(InpEAName + " | " + InpVariant, 16, 26);
+   g_dash.Init(
+      "EAQ_PRO_",
+      StringFormat("%s %s | %s %s [Grid %.2f+%.2f]", InpEAName, InpVariant, _Symbol, EnumToString(InpTimeframe), InpInitLot, InpLotInc),
+      InpShowDashboard
+   );
 
    int bLv, sLv; double bLot, sLot, lastB, lastS;
    EAQ_ScanGridState(bLv, sLv, bLot, sLot, lastB, lastS);
@@ -3409,7 +3424,7 @@ void OnDeinit(const int reason)
 {{
    EventKillTimer();
    ObjectsDeleteAll(0, "EAQ_OV_GRID_");
-   g_dash.Deinit();
+   g_dash.Destroy();
 }}
 
 void OnTimer()
@@ -3419,7 +3434,7 @@ void OnTimer()
 
 void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
 {{
-   g_dash.OnChartEvent(id, lparam, dparam, sparam);
+   g_dash.OnChartEvent(id, sparam);
 }}
 
 void OnTick()
@@ -3457,7 +3472,7 @@ void OnTick()
    if(bid >= g_lastSellOpen + InpGridStep && (InpMaxLevels == 0 || g_sellLv < InpMaxLevels))
    {{
       double lotS = EAQ_NormalizeLot(InpInitLot + g_sellLv * InpLotInc);
-      if(trade.Sell(lotS, _Symbol, bid, 0.0, 0.0, StringFormat("GH_C%d_S%d", g_cycleId, g_sellLv + 1)))
+      if(g_trade.Sell(lotS, _Symbol, bid, 0.0, 0.0, StringFormat("GH_C%d_S%d", g_cycleId, g_sellLv + 1)))
       {{
          g_sellLv++;
          g_lastSellOpen = bid;
@@ -3469,7 +3484,7 @@ void OnTick()
    if(ask <= g_lastBuyOpen - InpGridStep && (InpMaxLevels == 0 || g_buyLv < InpMaxLevels))
    {{
       double lotB = EAQ_NormalizeLot(InpInitLot + g_buyLv * InpLotInc);
-      if(trade.Buy(lotB, _Symbol, ask, 0.0, 0.0, StringFormat("GH_C%d_B%d", g_cycleId, g_buyLv + 1)))
+      if(g_trade.Buy(lotB, _Symbol, ask, 0.0, 0.0, StringFormat("GH_C%d_B%d", g_cycleId, g_buyLv + 1)))
       {{
          g_buyLv++;
          g_lastBuyOpen = ask;

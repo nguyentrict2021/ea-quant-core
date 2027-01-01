@@ -603,6 +603,12 @@ def test_invariant_12_arithmetic_grid_hedge_and_mq5():
     assert bool((df["PnL"] >= 1.0 - 1e-6).all()), f"Expected net cycle PnL >= $1.00, got min={df['PnL'].min()}"
     assert "CLOSE_ALL" in set(ev_df["Action"])
 
+    # Negative test: verify MQ5_HEADER_API_CONTRACT catches broken Dashboard.mqh / RiskGuard.mqh calls
+    broken_mq5 = out["code"].replace("g_dash.Destroy();", "g_dash.Deinit();").replace("g_dash.OnChartEvent(id, sparam);", "g_dash.OnChartEvent(id, lparam, dparam, sparam);")
+    bad_audit = val.audit_mq5_source(broken_mq5, sl_on_bar_close=False, hard_sl_cap_usd=0.0, strict=False, show_html=False)
+    assert not bad_audit["passed"], "Expected MQ5_HEADER_API_CONTRACT to fail on broken Dashboard calls"
+    assert any("MQ5_HEADER_API_CONTRACT" in x for x in bad_audit["issues"])
+
 
 
 

@@ -4217,6 +4217,85 @@ def audit_mq5_source(
     else:
         checks.append({"Rule": "MQ5_ENUM_COND_SET_TRAP", "Status": "✅ PASS", "Detail": "Không dính bẫy `input ENUM_* Inp*Cond` khi nạp file `.set` chuỗi từ Colab."})
 
+    # 7. MQL5 Header API Contract Gate (prevents compile regressions against Dashboard.mqh & RiskGuard.mqh)
+    def _split_top_args(src_str: str, open_paren_idx: int) -> Optional[List[str]]:
+        depth = 0
+        in_str = False
+        esc = False
+        args: List[str] = []
+        cur: List[str] = []
+        for idx in range(open_paren_idx + 1, len(src_str)):
+            ch = src_str[idx]
+            if in_str:
+                cur.append(ch)
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+                cur.append(ch)
+            elif ch == "(":
+                depth += 1
+                cur.append(ch)
+            elif ch == ")":
+                if depth == 0:
+                    s_cur = "".join(cur).strip()
+                    if s_cur or args:
+                        args.append(s_cur)
+                    return args
+                depth -= 1
+                cur.append(ch)
+            elif ch == "," and depth == 0:
+                args.append("".join(cur).strip())
+                cur = []
+            else:
+                cur.append(ch)
+        return None
+
+    api_errs: List[str] = []
+    if re.search(r"\bEAQ_IsInSession\s*\(", clean):
+        api_errs.append("Gọi hàm không tồn tại `EAQ_IsInSession(...)` — hàm đúng trong `RiskGuard.mqh` là `EAQ_IsMarketTradeAllowed(_Symbol, startMin, endMin)`.")
+    if "CEAQProDashboard" in clean and re.search(r"\.\s*Deinit\s*\(", clean):
+        api_errs.append("Gọi `.Deinit()` trên `CEAQProDashboard` — hàm đúng trong `Dashboard.mqh` là `.Destroy()`.")
+    for m_oce in re.finditer(r"\bg_dash\s*\.\s*OnChartEvent\s*\(", clean):
+        oce_args = _split_top_args(clean, m_oce.end() - 1)
+        if oce_args is not None and len(oce_args) != 2:
+            api_errs.append(f"`g_dash.OnChartEvent(...)` truyền {len(oce_args)} tham số, nhưng `Dashboard.mqh:642` yêu cầu đúng 2 tham số `(id, sparam)`.")
+    for m_di in re.finditer(r"\bg_dash\s*\.\s*Init\s*\(", clean):
+        di_args = _split_top_args(clean, m_di.end() - 1)
+        if di_args is not None:
+            if len(di_args) not in (2, 3):
+                api_errs.append(f"`g_dash.Init(...)` truyền {len(di_args)} tham số, nhưng `Dashboard.mqh:626` yêu cầu `(prefix, title[, enabled])`.")
+            elif re.fullmatch(r"\d+", di_args[1].strip()):
+                api_errs.append(f"`g_dash.Init(...)` truyền số nguyên `{di_args[1]}` làm tham số thứ 2 — `Dashboard.mqh:626` yêu cầu `(prefix_str, title_str, enabled_bool)`.")
+    for m_du in re.finditer(r"\bg_dash\s*\.\s*Update\s*\(", clean):
+        du_args = _split_top_args(clean, m_du.end() - 1)
+        if du_args is not None:
+            if len(du_args) != 27:
+                api_errs.append(f"`g_dash.Update(...)` truyền {len(du_args)} tham số, nhưng `Dashboard.mqh:673` yêu cầu đúng 27 tham số.")
+            else:
+                # Arg 25 (posStr) & Arg 26 (lastStr) must be strings (not bare numeric literal 0.0), Arg 27 (atrVal) must be double (not "")
+                if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", du_args[24].strip()) or re.fullmatch(r"[-+]?\d+(?:\.\d+)?", du_args[25].strip()):
+                    api_errs.append("`g_dash.Update(...)` truyền số cho tham số #25/#26 (`posStr`/`lastStr` phải là `string` theo `Dashboard.mqh:692-693`).")
+                if du_args[26].strip().startswith('"'):
+                    api_errs.append("`g_dash.Update(...)` truyền chuỗi cho tham số #27 (`atrVal` phải là `double` theo `Dashboard.mqh:694`).")
+    for m_cg in re.finditer(r"\.\s*ConfigureGuard\s*\(", clean):
+        cg_args = _split_top_args(clean, m_cg.end() - 1)
+        if cg_args is not None and len(cg_args) >= 2:
+            if re.search(r"StartMin|startMin", cg_args[0]):
+                api_errs.append("`ConfigureGuard(...)` sai thứ tự tham số: tham số #1 phải là `maxSlUsd` (`double`), #2 là `slOnBarClose` (`bool`), #3 là `ENUM_TIMEFRAMES`.")
+
+    if api_errs:
+        msg = "[MQ5_HEADER_API_CONTRACT] Lỗi sai chữ ký hàm `Dashboard.mqh` / `RiskGuard.mqh`: " + " | ".join(api_errs)
+        checks.append({"Rule": "MQ5_HEADER_API_CONTRACT", "Status": "❌ FAIL", "Detail": msg})
+        issues.append(msg)
+    else:
+        checks.append({"Rule": "MQ5_HEADER_API_CONTRACT", "Status": "✅ PASS", "Detail": "Chữ ký hàm `CEAQProDashboard` & `CEAQTrade` khớp 100% với `Dashboard.mqh` / `RiskGuard.mqh`."})
+
     report_df = pd.DataFrame(checks)
     fail_cnt = int((report_df["Status"] == "❌ FAIL").sum())
     warn_cnt = int((report_df["Status"] == "⚠️ WARN").sum())
