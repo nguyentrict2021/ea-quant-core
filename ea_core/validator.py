@@ -1347,6 +1347,8 @@ def enable_changelog_guard(
             from . import ui as _eui
             _eui._RENDERED_TABLES_IN_CELL.clear()
             _eui._RENDERED_MQ5_IN_CELL = False
+            _eui._MQ5_AUDIT_FAILURES_IN_CELL.clear()
+            _eui._MQ5_SKELETONS_IN_CELL.clear()
         except Exception:
             pass
         if not enable_static_guard:
@@ -1525,6 +1527,49 @@ def enable_changelog_guard(
                         if strict:
                             raise RuntimeError(msg_sm)
                         break
+
+            # TẦNG 1D-2 — UNIVERSAL PER-ROW MQ5 AUDIT PASS & ZERO-SKELETON GATE (chặn cứng nếu BẤT KỲ dòng nào Audit Fail hoặc chỉ là skeleton!)
+            if "# skip mq5_row_audit_guard" not in code:
+                try:
+                    from . import ui as _eui_aud
+                    _mq5_fails = list(getattr(_eui_aud, "_MQ5_AUDIT_FAILURES_IN_CELL", []) or [])
+                    _mq5_skels = list(getattr(_eui_aud, "_MQ5_SKELETONS_IN_CELL", []) or [])
+                except Exception:
+                    _mq5_fails, _mq5_skels = [], []
+
+                if _mq5_fails:
+                    _fail_preview = "\n".join(f"  - {x}" for x in _mq5_fails[:8])
+                    _msg_af = (
+                        f"⛔ [MQ5_ROW_AUDIT_FAILED — {eff_label}] Phát hiện {len(_mq5_fails)} dòng bị `⚠️ Audit Fail` khi sinh file `.mq5`! "
+                        f"BẮT BUỘC sửa lỗi trong `ea_core/mq5_gen.py` cho mọi dòng PASS 10/10 luật Audit trước khi được qua:\n{_fail_preview}"
+                    )
+                    display(HTML(
+                        f"<div style='margin:10px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+                        f"border-radius:6px;color:#ffa198;font-size:12.5px;font-family:Segoe UI,Arial,sans-serif;'>"
+                        f"<b style='color:#f85149;'>⛔ MQ5 ROW AUDIT FAILED ({eff_label} — {len(_mq5_fails)} dòng lỗi)</b><br>"
+                        f"<pre style='margin:6px 0 0 0;white-space:pre-wrap;color:#ffdcd7;'>{_fail_preview}</pre>"
+                        f"</div>"
+                    ))
+                    if strict:
+                        raise RuntimeError(_msg_af)
+
+                if _mq5_skels and "# skip skeleton_guard" not in code:
+                    _skel_preview = "\n".join(f"  - {x}" for x in _mq5_skels[:8])
+                    _msg_sk = (
+                        f"⛔ [MQ5_SKELETON_FORBIDDEN — {eff_label}] Phát hiện {len(_mq5_skels)} dòng chỉ sinh ra `🧩 .mq5 (skeleton)` "
+                        f"(chưa có preset 1:1 thực sự trong `ea_core/mq5_gen.py`)! "
+                        f"Bảng vẫn hiển thị nhãn `.mq5 (skeleton)` để bạn kiểm tra, nhưng Validator CHẶN CỨNG không cho PASS cho tới khi bổ sung preset 1:1 hoàn chỉnh:\n{_skel_preview}"
+                    )
+                    display(HTML(
+                        f"<div style='margin:10px 0;padding:10px 14px;background:#2b1d0b;border:1px solid #d29922;"
+                        f"border-radius:6px;color:#f2cc60;font-size:12.5px;font-family:Segoe UI,Arial,sans-serif;'>"
+                        f"<b style='color:#d29922;'>⛔ PHÁT HIỆN .MQ5 SKELETON — CHẶN PASS ({eff_label} — {len(_mq5_skels)} dòng)</b><br>"
+                        f"File <code>.mq5 (skeleton)</code> chưa có logic giao dịch thật. Bắt buộc bổ sung preset 1:1 vào <code>ea_core/mq5_gen.py</code> trước khi PASS:<br>"
+                        f"<pre style='margin:6px 0 0 0;white-space:pre-wrap;color:#ffe69c;'>{_skel_preview}</pre>"
+                        f"</div>"
+                    ))
+                    if strict:
+                        raise RuntimeError(_msg_sk)
 
             # TẦNG 1E — UNIVERSAL REAL TIMESTAMP & GOVERNANCE GUARD (chặn cell né # @title Stage X để chạy backtest không timestamp/không Changelog!)
             if "# skip backtest_governance_guard" not in code:
@@ -4102,6 +4147,7 @@ def audit_mq5_source(
     sl_on_bar_close: bool = True,
     hard_sl_cap_usd: float = 20.0,
     expect_wilder_adx: bool = False,
+    expected_set_params: Optional[Dict[str, Any]] = None,
     strict: bool = False,
     show_html: bool = True,
 ) -> Dict[str, Any]:
@@ -4295,6 +4341,54 @@ def audit_mq5_source(
         issues.append(msg)
     else:
         checks.append({"Rule": "MQ5_HEADER_API_CONTRACT", "Status": "✅ PASS", "Detail": "Chữ ký hàm `CEAQProDashboard` & `CEAQTrade` khớp 100% với `Dashboard.mqh` / `RiskGuard.mqh`."})
+
+    # 8. MQL5 Syntax Sanity (balanced braces/parens, no leaked Python True/False/None or unformatted {placeholder})
+    no_str = re.sub(r'"(?:\\.|[^"\\])*"', '""', clean)
+    syn_errs: List[str] = []
+    if no_str.count("{") != no_str.count("}"):
+        syn_errs.append(f"Lệch ngoặc nhọn `{{}}`: {{={no_str.count('{')} vs }}={no_str.count('}')}.")
+    if no_str.count("(") != no_str.count(")"):
+        syn_errs.append(f"Lệch ngoặc tròn `()`: (={no_str.count('(')} vs )={no_str.count(')')}.")
+    if re.search(r"=\s*(?:True|False|None)\s*;", no_str):
+        syn_errs.append("Phát hiện giá trị Python `True`/`False`/`None` lọt vào mã MQL5 (phải là `true`/`false`/`NULL`).")
+    leaked_ph = re.findall(r"\{[a-zA-Z_][a-zA-Z0-9_]*\}", no_str)
+    if leaked_ph:
+        syn_errs.append(f"Phát hiện biến template Python chưa thay thế: {', '.join(leaked_ph[:4])}.")
+    if syn_errs:
+        msg = "[MQ5_SYNTAX_SANITY] Lỗi cú pháp MQL5 cơ bản: " + " | ".join(syn_errs)
+        checks.append({"Rule": "MQ5_SYNTAX_SANITY", "Status": "❌ FAIL", "Detail": msg})
+        issues.append(msg)
+    else:
+        checks.append({"Rule": "MQ5_SYNTAX_SANITY", "Status": "✅ PASS", "Detail": "Cân bằng ngoặc `{}`/`()`, không lọt biến Python vào mã MQL5."})
+
+    # 9. .set ↔ .mq5 Input Parameter Parity (every Inp* in .set must be declared in .mq5)
+    if isinstance(expected_set_params, dict) and expected_set_params:
+        _ignore_inp = {"InpSymbol", "InpComment", "InpPreset", "InpVariantName", "InpEA"}
+        declared_inps = set(re.findall(r"\binput\s+[A-Za-z0-9_]+\s+(Inp[A-Za-z0-9_]+)\b", clean))
+        missing_inps = [
+            str(k) for k in expected_set_params.keys()
+            if isinstance(k, str) and k.startswith("Inp") and k not in _ignore_inp and k not in declared_inps
+        ]
+        # Only fail when a significant fraction or explicit preset params are missing? No — check strictly,
+        # while allowing known cross-preset alias keys if the MQ5 declares the canonical equivalent.
+        _alias_equiv = {
+            "InpTP_RR": "InpTPRR", "InpTPRR": "InpTP_RR",
+            "InpLotSize": "InpFixedLot", "InpFixedLot": "InpLotSize",
+            "InpSessStart": "InpStartMin", "InpSessEnd": "InpEndMin",
+            "InpStartMin": "InpSessStart", "InpEndMin": "InpSessEnd",
+        }
+        truly_missing = [
+            k for k in missing_inps
+            if _alias_equiv.get(k, "") not in declared_inps
+        ]
+        if truly_missing and len(declared_inps) > 0:
+            msg = (
+                f"[MQ5_SET_PARAM_PARITY] File `.set` truyền {len(truly_missing)} tham số không tồn tại trong `.mq5`: "
+                f"{', '.join(truly_missing[:6])}. Cần đồng bộ khai báo `input` trong `ea_core/mq5_gen.py`!"
+            )
+            checks.append({"Rule": "MQ5_SET_PARAM_PARITY", "Status": "⚠️ WARN", "Detail": msg})
+        else:
+            checks.append({"Rule": "MQ5_SET_PARAM_PARITY", "Status": "✅ PASS", "Detail": f"Khớp tham số `.set` ↔ `.mq5` ({len(declared_inps)} inputs)."})
 
     report_df = pd.DataFrame(checks)
     fail_cnt = int((report_df["Status"] == "❌ FAIL").sum())

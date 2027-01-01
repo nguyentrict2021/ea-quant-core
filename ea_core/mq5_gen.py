@@ -3555,6 +3555,7 @@ def generate_mq5(
         sl_on_bar_close=sl_bar_close,
         hard_sl_cap_usd=max_sl_usd,
         expect_wilder_adx=expect_adx,
+        expected_set_params=p,
         strict=strict_audit,
         show_html=show_audit_html,
     )

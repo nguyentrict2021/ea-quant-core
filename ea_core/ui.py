@@ -22,6 +22,9 @@ from .validator import enable_changelog_guard  # noqa: F401
 _LAST_CHANGELOG_WRITE: Dict[str, Any] = {}
 _RENDERED_TABLES_IN_CELL: List[str] = []
 _RENDERED_MQ5_IN_CELL: bool = False
+_MQ5_AUDIT_FAILURES_IN_CELL: List[str] = []
+_MQ5_SKELETONS_IN_CELL: List[str] = []
+_MQ5_GEN_MTIME: float = 0.0
 
 
 def get_colab_notebook_name(default: str = "EA_Project.ipynb") -> str:
@@ -112,7 +115,18 @@ def _auto_attach_mq5_column(
     if not has_set_link:
         return df
 
+    global _MQ5_GEN_MTIME
+    import importlib as _imp
     from . import mq5_gen as _mq5
+    try:
+        _mf = getattr(_mq5, "__file__", "") or ""
+        if _mf and os.path.exists(_mf):
+            _mt = os.path.getmtime(_mf)
+            if _MQ5_GEN_MTIME > 0.0 and _mt > _MQ5_GEN_MTIME:
+                _imp.reload(_mq5)
+            _MQ5_GEN_MTIME = _mt
+    except Exception:
+        pass
 
     active_spec = mq5_spec if isinstance(mq5_spec, dict) else _ACTIVE_MQ5_SPEC
     mq5_cells: List[str] = []
@@ -166,9 +180,13 @@ def _auto_attach_mq5_column(
                 show_audit_html=False,
             )
             mq5_fn = os.path.splitext(os.path.basename(set_fn))[0] + ".mq5" if set_fn else gen["filename"]
-            mq5_cells.append(make_mq5_link(mq5_fn, gen["code"], is_skeleton=bool(gen.get("is_skeleton", False))))
+            is_skel = bool(gen.get("is_skeleton", False))
+            if is_skel:
+                _MQ5_SKELETONS_IN_CELL.append(f"{variant} ({mq5_fn}): preset='{gen.get('preset', 'hybrid')}' (skeleton)")
+            mq5_cells.append(make_mq5_link(mq5_fn, gen["code"], is_skeleton=is_skel))
         except Exception as exc:
-            err_title = str(exc).splitlines()[0].replace('"', "'")[:180]
+            err_title = str(exc).splitlines()[0].replace('"', "'")[:200]
+            _MQ5_AUDIT_FAILURES_IN_CELL.append(f"{variant}: {err_title}")
             mq5_cells.append(f'<span style="color:#f85149;font-weight:600;" title="{err_title}">⚠️ Audit Fail</span>')
 
     out = df.copy()

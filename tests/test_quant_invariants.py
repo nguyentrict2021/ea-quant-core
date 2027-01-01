@@ -610,6 +610,39 @@ def test_invariant_12_arithmetic_grid_hedge_and_mq5():
     assert any("MQ5_HEADER_API_CONTRACT" in x for x in bad_audit["issues"])
 
 
+def test_invariant_13_mq5_10_rule_audit_and_zero_skeleton_gate():
+    """
+    INVARIANT 13 (Per-Row MQ5 10-Rule Audit & Zero-Skeleton Hard Gate):
+      - Verifies Rule 8 (MQ5_SYNTAX_SANITY) catches unbalanced braces & leaked Python True/False/None.
+      - Verifies ui._auto_attach_mq5_column populates `_MQ5_SKELETONS_IN_CELL` when a row falls back to
+        `.mq5 (skeleton)` (still displays the yellow badge, AND triggers Validator hard block).
+    """
+    import pandas as pd
+    import ea_core.ui as eui
+    import ea_core.mq5_gen as mq5_gen
+
+    # 1. Rule 8: Syntax Sanity catches leaked Python True & unbalanced braces
+    out = mq5_gen.generate_mq5(
+        params={"InpInitLot": 0.01, "InpLotInc": 0.01, "InpGridStep": 0.001, "InpTargetProfitUSD": 1.0},
+        ea_name="TestGrid", variant="Base", symbol="AUDCAD", tf="M1", strict_audit=True,
+    )
+    bad_syn = out["code"].replace("= true;", "= True;") + "\n{"
+    res_syn = val.audit_mq5_source(bad_syn, sl_on_bar_close=False, hard_sl_cap_usd=0.0, strict=False, show_html=False)
+    assert not res_syn["passed"]
+    assert any("MQ5_SYNTAX_SANITY" in x for x in res_syn["issues"])
+
+    # 2. Zero-Skeleton Tracker: unknown params -> skeleton displayed AND recorded in _MQ5_SKELETONS_IN_CELL
+    eui._MQ5_AUDIT_FAILURES_IN_CELL.clear()
+    eui._MQ5_SKELETONS_IN_CELL.clear()
+    skel_link = eui.make_set_link("UnknownStrat_V1.set", "InpTimeframe=M5\nInpMagic=12345\nInpUnknownAlpha=7\n")
+    df_skel = pd.DataFrame([{"Variant": "V1", "Net_Profit": 100.0, "Set_File": skel_link}])
+    html_out = eui.render_table(df_skel, title="Skeleton Test", show_html=False)
+    assert "skeleton" in html_out.lower(), "Expected .mq5 (skeleton) badge to still be displayed"
+    assert len(eui._MQ5_SKELETONS_IN_CELL) == 1, f"Expected 1 skeleton recorded for hard block, got {eui._MQ5_SKELETONS_IN_CELL}"
+    eui._MQ5_SKELETONS_IN_CELL.clear()
+
+
+
 
 
 
