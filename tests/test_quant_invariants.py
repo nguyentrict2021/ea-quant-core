@@ -597,6 +597,10 @@ def test_invariant_12_arithmetic_grid_hedge_and_mq5():
     assert len(ev_df) >= 10
     assert ev_df.iloc[0]["Action"] == "INIT_BUY"
     assert ev_df.iloc[1]["Action"] == "INIT_SELL"
+    assert ev_df.iloc[0]["EquityA"] == 10000.0 and ev_df.iloc[1]["EquityA"] == 10000.0
+    assert ev_df.iloc[0]["Equity"] < 10000.0
+    assert ev_df.iloc[1]["Equity"] < ev_df.iloc[0]["Equity"]
+    assert bool((df["PnL"] >= 1.0 - 1e-6).all()), f"Expected net cycle PnL >= $1.00, got min={df['PnL'].min()}"
     assert "CLOSE_ALL" in set(ev_df["Action"])
 
 

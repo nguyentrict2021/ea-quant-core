@@ -1144,7 +1144,7 @@ def simulate_arithmetic_grid_hedge(
                 floating = (
                     (bid * buy_lot_sum - buy_vp_sum) + (sell_vp_sum - ask * sell_lot_sum)
                 ) * contract_value_usd - tot_l * commission_per_lot + cycle_swap
-                equity_a = balance + floating
+                equity_a = balance
                 last_floating = floating
             continue
 
@@ -1220,7 +1220,7 @@ def simulate_arithmetic_grid_hedge(
             new_float = (
                 (bid * buy_lot_sum - buy_vp_sum) + (sell_vp_sum - ask * sell_lot_sum)
             ) * contract_value_usd - tot_l * commission_per_lot
-            equity_a = balance + new_float
+            equity_a = balance
             last_floating = new_float
             continue
 
@@ -1430,20 +1430,22 @@ def _trace_grid_hedge_events_nb(
                 floating = (
                     (bid * buy_lot_sum - buy_vp_sum) + (sell_vp_sum - ask * sell_lot_sum)
                 ) * contract_value_usd - tot_l * commission_per_lot
-                equity_a = balance + floating
-                # Log INIT_BUY
+                equity_a = balance
+                eq_after_buy = balance + (bid - ask) * init_lot * contract_value_usd - init_lot * commission_per_lot
+                eq_after_both = balance + floating
+                # Log INIT_BUY (spread of BUY only)
                 if ev_n < cap:
                     ev_cyc[ev_n] = cycle_id; ev_ms[ev_n] = ts; ev_act[ev_n] = 1
                     ev_lot[ev_n] = init_lot; ev_prc[ev_n] = ask; ev_ref[ev_n] = 0.0
                     ev_blv[ev_n] = 1; ev_slv[ev_n] = 0
-                    ev_eqa[ev_n] = equity_a; ev_eq[ev_n] = equity_a; ev_bal[ev_n] = balance; ev_pnl[ev_n] = 0.0
+                    ev_eqa[ev_n] = equity_a; ev_eq[ev_n] = eq_after_buy; ev_bal[ev_n] = balance; ev_pnl[ev_n] = 0.0
                     ev_n += 1
-                # Log INIT_SELL
+                # Log INIT_SELL (spread of BUY + SELL)
                 if ev_n < cap:
                     ev_cyc[ev_n] = cycle_id; ev_ms[ev_n] = ts; ev_act[ev_n] = 2
                     ev_lot[ev_n] = init_lot; ev_prc[ev_n] = bid; ev_ref[ev_n] = 0.0
                     ev_blv[ev_n] = 1; ev_slv[ev_n] = 1
-                    ev_eqa[ev_n] = equity_a; ev_eq[ev_n] = equity_a; ev_bal[ev_n] = balance; ev_pnl[ev_n] = 0.0
+                    ev_eqa[ev_n] = equity_a; ev_eq[ev_n] = eq_after_both; ev_bal[ev_n] = balance; ev_pnl[ev_n] = 0.0
                     ev_n += 1
             continue
 
@@ -1481,19 +1483,21 @@ def _trace_grid_hedge_events_nb(
             new_float = (
                 (bid * buy_lot_sum - buy_vp_sum) + (sell_vp_sum - ask * sell_lot_sum)
             ) * contract_value_usd - tot_l * commission_per_lot
-            equity_a = balance + new_float
+            equity_a = balance
+            eq_after_buy = balance + (bid - ask) * init_lot * contract_value_usd - init_lot * commission_per_lot
+            eq_after_both = balance + new_float
 
             if ev_n < cap:
                 ev_cyc[ev_n] = cycle_id; ev_ms[ev_n] = ts; ev_act[ev_n] = 1
                 ev_lot[ev_n] = init_lot; ev_prc[ev_n] = ask; ev_ref[ev_n] = 0.0
                 ev_blv[ev_n] = 1; ev_slv[ev_n] = 0
-                ev_eqa[ev_n] = equity_a; ev_eq[ev_n] = equity_a; ev_bal[ev_n] = balance; ev_pnl[ev_n] = 0.0
+                ev_eqa[ev_n] = equity_a; ev_eq[ev_n] = eq_after_buy; ev_bal[ev_n] = balance; ev_pnl[ev_n] = 0.0
                 ev_n += 1
             if ev_n < cap:
                 ev_cyc[ev_n] = cycle_id; ev_ms[ev_n] = ts; ev_act[ev_n] = 2
                 ev_lot[ev_n] = init_lot; ev_prc[ev_n] = bid; ev_ref[ev_n] = 0.0
                 ev_blv[ev_n] = 1; ev_slv[ev_n] = 1
-                ev_eqa[ev_n] = equity_a; ev_eq[ev_n] = equity_a; ev_bal[ev_n] = balance; ev_pnl[ev_n] = 0.0
+                ev_eqa[ev_n] = equity_a; ev_eq[ev_n] = eq_after_both; ev_bal[ev_n] = balance; ev_pnl[ev_n] = 0.0
                 ev_n += 1
             continue
 

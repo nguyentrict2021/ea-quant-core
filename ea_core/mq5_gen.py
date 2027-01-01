@@ -3306,6 +3306,7 @@ double EAQ_NormalizeLot(double lot)
 
 bool EAQ_StartNewCycle()
 {{
+   double eqBeforeOpen = AccountInfoDouble(ACCOUNT_EQUITY);
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double lot = EAQ_NormalizeLot(InpInitLot);
@@ -3320,7 +3321,7 @@ bool EAQ_StartNewCycle()
       g_sellLv       = 1;
       g_lastBuyOpen  = ask;
       g_lastSellOpen = bid;
-      g_equityA      = AccountInfoDouble(ACCOUNT_EQUITY);
+      g_equityA      = eqBeforeOpen;
       return true;
    }}
    return false;
