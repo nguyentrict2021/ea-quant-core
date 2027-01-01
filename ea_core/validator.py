@@ -775,6 +775,42 @@ def scan_cell_antipatterns(
                         f"Hãy dùng `ea_core.exec_numba.simulate_bar_signals(...)` từ GitHub (nếu cần cơ chế khớp lệnh mới, hãy bổ sung vào `ea-quant-core` trước)."
                     )
 
+        # (5) Chặn tạo dữ liệu tick GIẢ LẬP (np.random.*) ghi đè lên bids / asks / times_ms thật từ Stage 1 (MỌI cell ngoài Stage 1)
+        if stage_num != 1 and "# skip synthetic_guard" not in raw_cell:
+            has_random_call = bool(re.search(r"\b(?:np\.random\.|random\.(?:normal|gauss|uniform|randn))", raw_cell))
+            if has_random_call:
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Assign):
+                        for tgt in node.targets:
+                            if isinstance(tgt, ast.Name) and tgt.id in ("bids", "asks", "times_ms"):
+                                issues.append(
+                                    f"[SYNTHETIC_RANDOM_TICKS_FORBIDDEN] Dòng {node.lineno} ({stg_lbl}): Cấm dùng `np.random.*` để tạo dữ liệu giả lập "
+                                    f"và ghi đè biến `{tgt.id}` thật từ Stage 1! Hãy dùng trực tiếp `times_ms, bids, asks` đã nạp từ Stage 1."
+                                )
+                                break
+
+        # (6) Chặn vòng lặp mô phỏng tick cục bộ ở top-level (`for i in range(..., len(bids)):`) không dùng ea_core.exec_numba
+        if stage_num != 1 and "# skip github_sim_guard" not in raw_cell:
+            uses_github_exec = any(k in raw_cell for k in ("simulate_bar_signals", "simulate_stop_reentry"))
+            if not uses_github_exec:
+                for node in tree.body:
+                    if isinstance(node, ast.For):
+                        iter_src = ast.unparse(node.iter) if hasattr(ast, "unparse") else ""
+                        if re.search(r"len\s*\(\s*(?:bids|asks|times_ms|b_arr|a_arr|t_ms)\s*\)", iter_src):
+                            body_names = {
+                                n.id.lower() for n in ast.walk(node) if isinstance(n, ast.Name)
+                            }
+                            sim_state_hits = body_names & {
+                                "balance", "equity", "floating", "pnl", "cyclepnl",
+                                "buy_vols", "sell_vols", "pos_dir", "max_dd", "cycles",
+                            }
+                            if len(sim_state_hits) >= 2:
+                                issues.append(
+                                    f"[LOCAL_TOPLEVEL_SIM_LOOP_FORBIDDEN] Dòng {node.lineno} ({stg_lbl}): Phát hiện vòng lặp backtest tick cục bộ "
+                                    f"`for ... in {iter_src}` (trạng thái: {', '.join(sorted(sim_state_hits)[:4])}) viết thẳng trên Colab! "
+                                    f"Cấm tự viết engine khớp lệnh cục bộ — hãy dùng hoặc bổ sung engine chuẩn vào `ea_core.exec_numba` trên GitHub."
+                                )
+
     return issues
 
 
@@ -1489,6 +1525,63 @@ def enable_changelog_guard(
                         if strict:
                             raise RuntimeError(msg_sm)
                         break
+
+            # TẦNG 1E — UNIVERSAL REAL TIMESTAMP & GOVERNANCE GUARD (chặn cell né # @title Stage X để chạy backtest không timestamp/không Changelog!)
+            if "# skip backtest_governance_guard" not in code:
+                _ts_cols = {"open_time_utc", "open_time", "entry_time", "opentime", "close_time_utc", "close_time", "time", "timestamp"}
+                _tick_idx_cols = {"starttick", "endtick", "tick_idx", "start_tick", "end_tick"}
+                _bt_result_cols = {"cyclepnl", "balance", "equity", "net_profit", "net_usd", "pnl", "profit", "max_dd", "rf"}
+                for _vn, _val in list(ip.user_ns.items()):
+                    if _vn.startswith("_") or _vn.lower().startswith(skip_prefixes):
+                        continue
+                    if not isinstance(_val, pd.DataFrame) or len(_val) == 0:
+                        continue
+                    if prev_ids.get(_vn) == id(_val):
+                        continue
+                    _cols_l = {str(c).strip().lower() for c in _val.columns}
+                    # 1E: Bảng lệnh/chu kỳ dùng StartTick/EndTick thay vì timestamp thật
+                    if (_cols_l & _tick_idx_cols) and not (_cols_l & _ts_cols):
+                        _doc_ts = (
+                            "Bảng kết quả backtest BẮT BUỘC phải lưu cột thời gian thật `Open_Time_UTC` / `Close_Time_UTC` "
+                            "từ `times_ms` của Stage 1 để Validator kiểm chứng Session Lock (01:05–23:55) & DATE_FROM..DATE_TO!"
+                        )
+                        display(HTML(
+                            f"<div style='margin:10px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+                            f"border-radius:6px;color:#ffa198;font-size:12.5px;'>"
+                            f"<b style='color:#f85149;'>⛔ [MISSING_REAL_TIMESTAMPS — {eff_label} / {_vn}]</b><br>"
+                            f"Bảng `{_vn}` chỉ chứa chỉ số tick (`StartTick`/`EndTick`) mà KHÔNG có cột timestamp thật (`Open_Time_UTC`/`Close_Time_UTC`)."
+                            f"{_validator_doc_html(_doc_ts)}</div>"
+                        ))
+                        if strict:
+                            raise RuntimeError(f"⛔ [MISSING_REAL_TIMESTAMPS — {eff_label} / {_vn}] {_doc_ts}")
+                        break
+
+                    # 1F: Cell đặt tiêu đề né `Stage X` nhưng vẫn sinh bảng kết quả backtest mà không dùng ui.render_table / append_stage_changelog
+                    if stg_num is None and (_cols_l & _bt_result_cols) and len(_cols_l) >= 4:
+                        try:
+                            from . import ui as _eui_gov
+                            _has_ui_tbl = bool(getattr(_eui_gov, "_RENDERED_TABLES_IN_CELL", []))
+                            _last_cl = getattr(_eui_gov, "_LAST_CHANGELOG_RECORD", None) or {}
+                            _has_cl = float(_last_cl.get("ts", 0.0) or 0.0) >= float(cell_clock.get("start_ts", 0.0))
+                        except Exception:
+                            _has_ui_tbl, _has_cl = False, False
+                        if (not _has_ui_tbl) or (not _has_cl):
+                            _doc_gov = (
+                                "MỌI cell chạy mô phỏng / xuất bảng kết quả backtest (dù đặt `#@title Strategy:...` hay `Stage 2`) ĐỀU PHẢI:\n"
+                                "  1) Lọc dữ liệu theo `DATE_FROM, DATE_TO = val.get_project_date_range(globals())`\n"
+                                "  2) Hiển thị bảng bằng `h = ui.render_table(df, title=...)` (có cột `Set_File` -> tự sinh `MQ5_File`)\n"
+                                "  3) Lưu log bằng `ui.append_stage_changelog(...)`"
+                            )
+                            display(HTML(
+                                f"<div style='margin:10px 0;padding:10px 14px;background:#2b1111;border:1px solid #f85149;"
+                                f"border-radius:6px;color:#ffa198;font-size:12.5px;'>"
+                                f"<b style='color:#f85149;'>⛔ [BACKTEST_CELL_MISSING_GOVERNANCE — {eff_label} / {_vn}]</b><br>"
+                                f"Cell sinh bảng kết quả backtest `{_vn}` nhưng né tiêu đề `Stage X` và thiếu `ui.render_table` ({_has_ui_tbl}) / `ui.append_stage_changelog` ({_has_cl})."
+                                f"{_validator_doc_html(_doc_gov)}</div>"
+                            ))
+                            if strict:
+                                raise RuntimeError(f"⛔ [BACKTEST_CELL_MISSING_GOVERNANCE — {eff_label} / {_vn}]\n{_doc_gov}")
+                            break
 
         # TẦNG 2 — STAGE-SPECIFIC GUARDS (chỉ áp dụng cho các cell có # @title Stage 1..6)
         if stg_num is None and not stg_label:

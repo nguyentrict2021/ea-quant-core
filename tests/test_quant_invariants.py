@@ -501,5 +501,32 @@ def test_invariant_10_preflight_multi_asset_forex():
         cio.preflight_check(t_ms, b_flat, b_flat + 0.0001, label="FLAT_BAD")
 
 
+def test_invariant_11_anti_bypass_synthetic_and_toplevel_sim():
+    """
+    INVARIANT 11 (Anti-Bypass Universal Guards — regardless of #@title):
+      - Blocks cells overwriting `bids`/`asks` with `np.random.*` synthetic ticks.
+      - Blocks top-level local tick simulation loops (`for i in range(1, len(bids)):`)
+        even when the cell title avoids `Stage 2` (e.g., `#@title Strategy: Arithmetic Grid Hedge`).
+    """
+    bad_cell = '''#@title Strategy: Arithmetic Grid Hedge (Đối xứng 2 chiều) AUDCAD
+import numpy as np
+np.random.seed(42)
+mid = 0.93 + np.cumsum(np.random.normal(0, 0.00008, 30000))
+bids = np.round(mid - 0.0002, 5)
+asks = np.round(mid + 0.0002, 5)
+balance = 10000.0
+max_dd = 0.0
+for i in range(1, len(bids)):
+    floating = bids[i] - asks[i]
+    equity = balance + floating
+    if equity - balance < max_dd:
+        max_dd = equity - balance
+'''
+    issues = val.scan_cell_antipatterns(bad_cell, stage_num=None)
+    assert any("SYNTHETIC_RANDOM_TICKS_FORBIDDEN" in x for x in issues), f"Expected synthetic guard, got: {issues}"
+    assert any("LOCAL_TOPLEVEL_SIM_LOOP_FORBIDDEN" in x for x in issues), f"Expected top-level sim loop guard, got: {issues}"
+
+
+
 
 
