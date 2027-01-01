@@ -584,6 +584,21 @@ def test_invariant_12_arithmetic_grid_hedge_and_mq5():
     assert out["is_skeleton"] is False, "grid_hedge preset must not be skeleton"
     assert "EAQ_StartNewCycle" in out["code"] and "CEAQTrade" in out["code"]
 
+    # Verify 100-event individual order trace
+    ev_df = ex.trace_arithmetic_grid_hedge_events(
+        times_ms, bids, asks,
+        step_price=0.00100,
+        init_lot=0.01,
+        lot_inc=0.01,
+        target_profit_usd=1.0,
+        contract_value_usd=100000.0 / 1.38,
+        max_events=100,
+    )
+    assert len(ev_df) >= 10
+    assert ev_df.iloc[0]["Action"] == "INIT_BUY"
+    assert ev_df.iloc[1]["Action"] == "INIT_SELL"
+    assert "CLOSE_ALL" in set(ev_df["Action"])
+
 
 
 

@@ -1340,5 +1340,281 @@ def grid_hedge_result_to_df(res: tuple):
     })
 
 
+@njit(cache=False)
+def _trace_grid_hedge_events_nb(
+    times_ms: np.ndarray,
+    bids: np.ndarray,
+    asks: np.ndarray,
+    step_price: float,
+    init_lot: float = 0.01,
+    lot_inc: float = 0.01,
+    target_profit_usd: float = 1.0,
+    contract_value_usd: float = 72463.76811594203,
+    max_levels: int = 0,
+    initial_balance: float = 10000.0,
+    start_min: int = 65,
+    end_min: int = 1435,
+    commission_per_lot: float = 0.0,
+    swap_long_per_lot: float = 0.0,
+    swap_short_per_lot: float = 0.0,
+    swap_triple_dow: int = 2,
+    max_events: int = 100,
+):
+    """
+    Records the first `max_events` individual order actions (INIT_BUY=1, INIT_SELL=2,
+    ADD_BUY=3, ADD_SELL=4, CLOSE_ALL=5) with 1:1 parity to `simulate_arithmetic_grid_hedge`.
+    Stops immediately once `ev_n >= max_events` (< 1 ms runtime).
+    """
+    n_ticks = len(times_ms)
+    cap = max(1, max_events)
+    ev_cyc = np.empty(cap, dtype=np.int64)
+    ev_ms = np.empty(cap, dtype=np.int64)
+    ev_act = np.empty(cap, dtype=np.int8)   # 1=INIT_BUY, 2=INIT_SELL, 3=ADD_BUY, 4=ADD_SELL, 5=CLOSE_ALL
+    ev_lot = np.empty(cap, dtype=np.float64)
+    ev_prc = np.empty(cap, dtype=np.float64)
+    ev_ref = np.empty(cap, dtype=np.float64)
+    ev_blv = np.empty(cap, dtype=np.int64)
+    ev_slv = np.empty(cap, dtype=np.int64)
+    ev_eqa = np.empty(cap, dtype=np.float64)
+    ev_eq = np.empty(cap, dtype=np.float64)
+    ev_bal = np.empty(cap, dtype=np.float64)
+    ev_pnl = np.empty(cap, dtype=np.float64)
+    ev_n = 0
+
+    balance = initial_balance
+    cycle_id = 0
+    cycle_active = False
+    equity_a = initial_balance
+    buy_lv = 0
+    sell_lv = 0
+    buy_lot_sum = 0.0
+    buy_vp_sum = 0.0
+    sell_lot_sum = 0.0
+    sell_vp_sum = 0.0
+    last_buy_open = 0.0
+    last_sell_open = 0.0
+    cycle_swap = 0.0
+    cur_day = np.int64(-1)
+
+    for i in range(n_ticks):
+        if ev_n >= cap:
+            break
+        ts = times_ms[i]
+        bid = bids[i]
+        ask = asks[i]
+
+        day = ts // 86_400_000
+        if day != cur_day:
+            if cur_day >= 0 and cycle_active and (swap_long_per_lot != 0.0 or swap_short_per_lot != 0.0):
+                prev_dow = (cur_day + 3) % 7
+                swap_mult = 3.0 if prev_dow == swap_triple_dow else 1.0
+                cycle_swap += (swap_long_per_lot * buy_lot_sum + swap_short_per_lot * sell_lot_sum) * swap_mult
+            cur_day = day
+
+        in_sess = is_in_session(ts, start_min, end_min)
+
+        if not cycle_active:
+            if in_sess:
+                cycle_active = True
+                cycle_id += 1
+                buy_lv = 1
+                sell_lv = 1
+                buy_lot_sum = init_lot
+                buy_vp_sum = init_lot * ask
+                sell_lot_sum = init_lot
+                sell_vp_sum = init_lot * bid
+                last_buy_open = ask
+                last_sell_open = bid
+                cycle_swap = 0.0
+                tot_l = buy_lot_sum + sell_lot_sum
+                floating = (
+                    (bid * buy_lot_sum - buy_vp_sum) + (sell_vp_sum - ask * sell_lot_sum)
+                ) * contract_value_usd - tot_l * commission_per_lot
+                equity_a = balance + floating
+                # Log INIT_BUY
+                if ev_n < cap:
+                    ev_cyc[ev_n] = cycle_id; ev_ms[ev_n] = ts; ev_act[ev_n] = 1
+                    ev_lot[ev_n] = init_lot; ev_prc[ev_n] = ask; ev_ref[ev_n] = 0.0
+                    ev_blv[ev_n] = 1; ev_slv[ev_n] = 0
+                    ev_eqa[ev_n] = equity_a; ev_eq[ev_n] = equity_a; ev_bal[ev_n] = balance; ev_pnl[ev_n] = 0.0
+                    ev_n += 1
+                # Log INIT_SELL
+                if ev_n < cap:
+                    ev_cyc[ev_n] = cycle_id; ev_ms[ev_n] = ts; ev_act[ev_n] = 2
+                    ev_lot[ev_n] = init_lot; ev_prc[ev_n] = bid; ev_ref[ev_n] = 0.0
+                    ev_blv[ev_n] = 1; ev_slv[ev_n] = 1
+                    ev_eqa[ev_n] = equity_a; ev_eq[ev_n] = equity_a; ev_bal[ev_n] = balance; ev_pnl[ev_n] = 0.0
+                    ev_n += 1
+            continue
+
+        tot_l = buy_lot_sum + sell_lot_sum
+        floating = (
+            (bid * buy_lot_sum - buy_vp_sum) + (sell_vp_sum - ask * sell_lot_sum)
+        ) * contract_value_usd - tot_l * commission_per_lot + cycle_swap
+        equity = balance + floating
+
+        if not in_sess:
+            continue
+
+        # 1. Close All & immediately start new cycle
+        if equity - equity_a >= target_profit_usd:
+            pnl_cycle = equity - balance
+            balance = equity
+            if ev_n < cap:
+                ev_cyc[ev_n] = cycle_id; ev_ms[ev_n] = ts; ev_act[ev_n] = 5
+                ev_lot[ev_n] = tot_l; ev_prc[ev_n] = 0.5 * (bid + ask); ev_ref[ev_n] = equity - equity_a
+                ev_blv[ev_n] = buy_lv; ev_slv[ev_n] = sell_lv
+                ev_eqa[ev_n] = equity_a; ev_eq[ev_n] = equity; ev_bal[ev_n] = balance; ev_pnl[ev_n] = pnl_cycle
+                ev_n += 1
+
+            cycle_id += 1
+            buy_lv = 1
+            sell_lv = 1
+            buy_lot_sum = init_lot
+            buy_vp_sum = init_lot * ask
+            sell_lot_sum = init_lot
+            sell_vp_sum = init_lot * bid
+            last_buy_open = ask
+            last_sell_open = bid
+            cycle_swap = 0.0
+            tot_l = buy_lot_sum + sell_lot_sum
+            new_float = (
+                (bid * buy_lot_sum - buy_vp_sum) + (sell_vp_sum - ask * sell_lot_sum)
+            ) * contract_value_usd - tot_l * commission_per_lot
+            equity_a = balance + new_float
+
+            if ev_n < cap:
+                ev_cyc[ev_n] = cycle_id; ev_ms[ev_n] = ts; ev_act[ev_n] = 1
+                ev_lot[ev_n] = init_lot; ev_prc[ev_n] = ask; ev_ref[ev_n] = 0.0
+                ev_blv[ev_n] = 1; ev_slv[ev_n] = 0
+                ev_eqa[ev_n] = equity_a; ev_eq[ev_n] = equity_a; ev_bal[ev_n] = balance; ev_pnl[ev_n] = 0.0
+                ev_n += 1
+            if ev_n < cap:
+                ev_cyc[ev_n] = cycle_id; ev_ms[ev_n] = ts; ev_act[ev_n] = 2
+                ev_lot[ev_n] = init_lot; ev_prc[ev_n] = bid; ev_ref[ev_n] = 0.0
+                ev_blv[ev_n] = 1; ev_slv[ev_n] = 1
+                ev_eqa[ev_n] = equity_a; ev_eq[ev_n] = equity_a; ev_bal[ev_n] = balance; ev_pnl[ev_n] = 0.0
+                ev_n += 1
+            continue
+
+        # 2. Price Up -> Add Arithmetic SELL level
+        if bid >= last_sell_open + step_price and (max_levels == 0 or sell_lv < max_levels):
+            prev_ref = last_sell_open
+            new_lot = init_lot + sell_lv * lot_inc
+            sell_lv += 1
+            sell_lot_sum += new_lot
+            sell_vp_sum += new_lot * bid
+            last_sell_open = bid
+            if ev_n < cap:
+                ev_cyc[ev_n] = cycle_id; ev_ms[ev_n] = ts; ev_act[ev_n] = 4
+                ev_lot[ev_n] = new_lot; ev_prc[ev_n] = bid; ev_ref[ev_n] = prev_ref + step_price
+                ev_blv[ev_n] = buy_lv; ev_slv[ev_n] = sell_lv
+                ev_eqa[ev_n] = equity_a; ev_eq[ev_n] = equity; ev_bal[ev_n] = balance; ev_pnl[ev_n] = 0.0
+                ev_n += 1
+
+        # 3. Price Down -> Add Arithmetic BUY level
+        if ask <= last_buy_open - step_price and (max_levels == 0 or buy_lv < max_levels):
+            prev_ref = last_buy_open
+            new_lot = init_lot + buy_lv * lot_inc
+            buy_lv += 1
+            buy_lot_sum += new_lot
+            buy_vp_sum += new_lot * ask
+            last_buy_open = ask
+            if ev_n < cap:
+                ev_cyc[ev_n] = cycle_id; ev_ms[ev_n] = ts; ev_act[ev_n] = 3
+                ev_lot[ev_n] = new_lot; ev_prc[ev_n] = ask; ev_ref[ev_n] = prev_ref - step_price
+                ev_blv[ev_n] = buy_lv; ev_slv[ev_n] = sell_lv
+                ev_eqa[ev_n] = equity_a; ev_eq[ev_n] = equity; ev_bal[ev_n] = balance; ev_pnl[ev_n] = 0.0
+                ev_n += 1
+
+    return (
+        ev_cyc[:ev_n], ev_ms[:ev_n], ev_act[:ev_n], ev_lot[:ev_n], ev_prc[:ev_n],
+        ev_ref[:ev_n], ev_blv[:ev_n], ev_slv[:ev_n], ev_eqa[:ev_n], ev_eq[:ev_n],
+        ev_bal[:ev_n], ev_pnl[:ev_n],
+    )
+
+
+def trace_arithmetic_grid_hedge_events(
+    times_ms: np.ndarray,
+    bids: np.ndarray,
+    asks: np.ndarray,
+    *,
+    step_price: float,
+    init_lot: float = 0.01,
+    lot_inc: float = 0.01,
+    target_profit_usd: float = 1.0,
+    contract_value_usd: float = 72463.76811594203,
+    max_levels: int = 0,
+    initial_balance: float = 10000.0,
+    start_min: int = 65,
+    end_min: int = 1435,
+    commission_per_lot: float = 0.0,
+    swap_long_per_lot: float = 0.0,
+    swap_short_per_lot: float = 0.0,
+    swap_triple_dow: int = 2,
+    max_events: int = 100,
+    price_digits: int = 5,
+):
+    """Return a readable audit DataFrame of the first `max_events` individual Grid Hedge actions."""
+    import pandas as pd
+
+    (
+        ev_cyc, ev_ms, ev_act, ev_lot, ev_prc, ev_ref,
+        ev_blv, ev_slv, ev_eqa, ev_eq, ev_bal, ev_pnl,
+    ) = _trace_grid_hedge_events_nb(
+        times_ms, bids, asks,
+        float(step_price), float(init_lot), float(lot_inc), float(target_profit_usd),
+        float(contract_value_usd), int(max_levels), float(initial_balance),
+        int(start_min), int(end_min), float(commission_per_lot),
+        float(swap_long_per_lot), float(swap_short_per_lot), int(swap_triple_dow),
+        int(max_events),
+    )
+
+    n = len(ev_cyc)
+    if n == 0:
+        return pd.DataFrame(columns=[
+            "#", "Cycle", "Time_UTC", "Action", "Side", "Lot", "Price",
+            "BuyLv", "SellLv", "EquityA", "Equity", "dEq_vs_EqA", "Balance", "Note",
+        ])
+
+    dt_s = pd.to_datetime(np.asarray(ev_ms, dtype=np.int64), unit="ms").strftime("%Y-%m-%d %H:%M:%S")
+    act_map = {1: "INIT_BUY", 2: "INIT_SELL", 3: "ADD_BUY", 4: "ADD_SELL", 5: "CLOSE_ALL"}
+    side_map = {1: "BUY", 2: "SELL", 3: "BUY", 4: "SELL", 5: "ALL"}
+    fmt = f"{{:.{int(price_digits)}f}}"
+
+    actions, sides, notes = [], [], []
+    for k in range(n):
+        a = int(ev_act[k])
+        actions.append(act_map.get(a, str(a)))
+        sides.append(side_map.get(a, ""))
+        if a == 1:
+            notes.append(f"Khởi tạo vòng #{int(ev_cyc[k])}: BUY {ev_lot[k]:.2f} @ Ask")
+        elif a == 2:
+            notes.append(f"Khởi tạo vòng #{int(ev_cyc[k])}: SELL {ev_lot[k]:.2f} @ Bid (EqA={ev_eqa[k]:.2f})")
+        elif a == 3:
+            notes.append(f"Giá giảm: Ask <= {fmt.format(ev_ref[k])} -> nhồi BUY tầng {int(ev_blv[k])} ({ev_lot[k]:.2f})")
+        elif a == 4:
+            notes.append(f"Giá tăng: Bid >= {fmt.format(ev_ref[k])} -> nhồi SELL tầng {int(ev_slv[k])} ({ev_lot[k]:.2f})")
+        else:
+            notes.append(f"Close All (Eq-EqA={ev_ref[k]:+.2f}$ >= {target_profit_usd:.2f}$ | PnL={ev_pnl[k]:+.2f}$)")
+
+    return pd.DataFrame({
+        "#": np.arange(1, n + 1, dtype=np.int64),
+        "Cycle": np.asarray(ev_cyc, dtype=np.int64),
+        "Time_UTC": dt_s,
+        "Action": actions,
+        "Side": sides,
+        "Lot": np.round(np.asarray(ev_lot, dtype=np.float64), 2),
+        "Price": np.round(np.asarray(ev_prc, dtype=np.float64), int(price_digits)),
+        "BuyLv": np.asarray(ev_blv, dtype=np.int64),
+        "SellLv": np.asarray(ev_slv, dtype=np.int64),
+        "EquityA": np.round(np.asarray(ev_eqa, dtype=np.float64), 2),
+        "Equity": np.round(np.asarray(ev_eq, dtype=np.float64), 2),
+        "dEq_vs_EqA": np.round(np.asarray(ev_eq, dtype=np.float64) - np.asarray(ev_eqa, dtype=np.float64), 2),
+        "Balance": np.round(np.asarray(ev_bal, dtype=np.float64), 2),
+        "Note": notes,
+    })
+
+
 
 
