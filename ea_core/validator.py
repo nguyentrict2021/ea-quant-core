@@ -791,7 +791,7 @@ def scan_cell_antipatterns(
 
         # (6) Chặn vòng lặp mô phỏng tick cục bộ ở top-level (`for i in range(..., len(bids)):`) không dùng ea_core.exec_numba
         if stage_num != 1 and "# skip github_sim_guard" not in raw_cell:
-            uses_github_exec = any(k in raw_cell for k in ("simulate_bar_signals", "simulate_stop_reentry"))
+            uses_github_exec = any(k in raw_cell for k in ("simulate_bar_signals", "simulate_stop_reentry", "simulate_arithmetic_grid_hedge"))
             if not uses_github_exec:
                 for node in tree.body:
                     if isinstance(node, ast.For):

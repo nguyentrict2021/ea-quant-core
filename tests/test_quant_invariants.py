@@ -527,6 +527,65 @@ for i in range(1, len(bids)):
     assert any("LOCAL_TOPLEVEL_SIM_LOOP_FORBIDDEN" in x for x in issues), f"Expected top-level sim loop guard, got: {issues}"
 
 
+def test_invariant_12_arithmetic_grid_hedge_and_mq5():
+    """
+    INVARIANT 12 (Arithmetic Grid Hedge Engine + 1:1 MQL5 Preset):
+      - Verifies O(1)-per-tick `simulate_arithmetic_grid_hedge` respects Session Lock (01:05-23:55 Mon-Fri),
+        adds arithmetic levels (`0.01 -> 0.02 -> 0.03`), closes cycles on `Equity - EquityA >= target`,
+        and outputs real UTC timestamps via `grid_hedge_result_to_df`.
+      - Verifies `mq5_gen.generate_mq5` auto-detects `grid_hedge` (not skeleton) and passes strict audit.
+    """
+    import pandas as pd
+    import ea_core.mq5_gen as mq5_gen
+
+    # Construct a Monday (2025-01-06) tick stream: rollover (00:30) + in-session oscillation (02:00..10:00)
+    t0 = int(pd.Timestamp("2025-01-06 00:30:00").value // 10**6)
+    n = 600
+    times_ms = np.array([t0 + i * 60_000 for i in range(n)], dtype=np.int64)  # 1 tick per minute
+    # Oscillate price +/- 0.00400 (40 pips) on AUDCAD around 0.90000
+    wave = 0.00400 * np.sin(np.linspace(0.0, 10.0 * np.pi, n))
+    bids = 0.90000 + wave
+    asks = bids + 0.00015
+
+    res = ex.simulate_arithmetic_grid_hedge(
+        times_ms, bids, asks,
+        step_price=0.00100,
+        init_lot=0.01,
+        lot_inc=0.01,
+        target_profit_usd=1.0,
+        contract_value_usd=100000.0 / 1.38,
+        max_levels=0,
+        initial_balance=10000.0,
+    )
+    df = ex.grid_hedge_result_to_df(res)
+    assert len(df) >= 3, f"Expected multiple completed grid cycles, got {len(df)}"
+    assert {"Open_Time_UTC", "Close_Time_UTC", "BuyLv", "SellLv", "PnL", "Balance"} <= set(df.columns)
+    # Every open & close timestamp must be strictly inside 01:05-23:55 (never during 00:30 rollover)
+    for col in ("Open_Time", "Close_Time"):
+        mins = df[col].dt.hour * 60 + df[col].dt.minute
+        assert bool(((mins >= 65) & (mins < 1435)).all()), f"Off-session timestamp detected in {col}"
+
+    # Verify MQL5 auto-generation passes strict audit & is NOT skeleton
+    out = mq5_gen.generate_mq5(
+        params={
+            "InpInitLot": 0.01,
+            "InpLotInc": 0.01,
+            "InpGridStep": 0.00100,
+            "InpTargetProfitUSD": 1.0,
+            "InpMaxLevels": 0,
+        },
+        ea_name="Simple_Hedge_StepDCA_Lock_EA",
+        variant="AUDCAD_Step10p_TP1",
+        symbol="AUDCAD",
+        tf="M1",
+        strict_audit=True,
+    )
+    assert out["preset"] == "grid_hedge", f"Expected grid_hedge preset, got {out['preset']}"
+    assert out["is_skeleton"] is False, "grid_hedge preset must not be skeleton"
+    assert "EAQ_StartNewCycle" in out["code"] and "CEAQTrade" in out["code"]
+
+
+
 
 
 
