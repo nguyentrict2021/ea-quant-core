@@ -422,21 +422,33 @@ def load_stage1_ticks(symbol="XAUUSD", start_date="2024-01-01", end_date="2026-1
 
     if not force_reload and os.path.exists(ssd_path):
         t0 = time.time()
-        z = np.load(ssd_path)
-        res = (z["times_ms"], z["bids"], z["asks"])
-        _bmin_c, _bmax_c = float(res[1].min()), float(res[1].max())
-        _bmid_c = max(0.5 * (_bmin_c + _bmax_c), 1e-9)
-        if not np.any(res[0][1:] < res[0][:-1]) and _bmin_c > 0.0 and ((_bmax_c - _bmin_c) / _bmid_c > 1e-4):
-            _RAM_CACHE[cache_key] = res
-            print(f"[Tier 2 SSD] Loaded {len(res[0]):,} ticks from {ssd_path} in {time.time()-t0:.2f}s", flush=True)
-            return res
-        print("[Tier 2 SSD] Invalid cache detected -> rebuilding from Drive...", flush=True)
+        try:
+            with np.load(ssd_path) as z:
+                res = (z["times_ms"], z["bids"], z["asks"])
+            _bmin_c, _bmax_c = float(res[1].min()), float(res[1].max())
+            _bmid_c = max(0.5 * (_bmin_c + _bmax_c), 1e-9)
+            if not np.any(res[0][1:] < res[0][:-1]) and _bmin_c > 0.0 and ((_bmax_c - _bmin_c) / _bmid_c > 1e-4):
+                _RAM_CACHE[cache_key] = res
+                print(f"[Tier 2 SSD] Loaded {len(res[0]):,} ticks from {ssd_path} in {time.time()-t0:.2f}s", flush=True)
+                return res
+            print("[Tier 2 SSD] Invalid cache detected -> removing & rebuilding from Drive...", flush=True)
+        except Exception as _exc:
+            print(f"[Tier 2 SSD] Corrupted/truncated cache ({_exc}) -> deleting & rebuilding from Drive...", flush=True)
+        try:
+            os.remove(ssd_path)
+        except OSError:
+            pass
 
     if r2_prefix is None:
         r2_prefix = f"ticks/VantageMarkets-Demo/{symbol}/"
     drive_dir = sync_r2_to_drive_if_needed(symbol=symbol, r2_prefix=r2_prefix)
     res = load_mt5t_bin_gz_dir(drive_dir, start_date=start_date, end_date=end_date)
-    np.savez(ssd_path, times_ms=res[0], bids=res[1], asks=res[2])
+    try:
+        tmp_path = ssd_path + ".tmp.npz"
+        np.savez(tmp_path, times_ms=res[0], bids=res[1], asks=res[2])
+        os.replace(tmp_path, ssd_path)
+    except Exception as _save_exc:
+        print(f"[Tier 2 SSD] Skip writing SSD cache ({_save_exc})", flush=True)
     _RAM_CACHE[cache_key] = res
     return res
 
