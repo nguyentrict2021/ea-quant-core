@@ -696,6 +696,70 @@ def test_invariant_14_crypto_usdt_24_7_bypass():
     assert "InpEndMin           = 1440;" in out["code"]
 
 
+def test_invariant_15_crypto_dca_netting_colab_web_parity():
+    """
+    INVARIANT 15 (Crypto Netting DCA — SHORT & LONG + 100% Colab Numba <-> Web Live Parity):
+      - Verifies exact XRPUSDT SHORT example: 1 XRP @ 0.70, +3% (0.721) -> Short 1.3 XRP (total 2.3),
+        -1% from weighted avg_price -> CLOSE_TP & reopen.
+      - Verifies symmetric LONG (+1), dynamic fee_pct, qty_step, max_levels (0=unlimited).
+      - Verifies `simulate_crypto_dca_netting` (Colab Numba) == `CryptoDCANettingEngine` (Web Live) 1:1.
+    """
+    import pandas as pd
+    import ea_core.crypto_dca as cdca
+
+    t0 = int(pd.Timestamp("2025-01-04 00:10:00").value // 10**6)  # Saturday 00:10 UTC (24/7 crypto)
+    # Exact XRPUSDT SHORT scenario: 0.70 -> 0.721 (+3%) -> 0.7040 (<= avg*0.99)
+    prices_short = np.array([0.7000, 0.7150, 0.7210, 0.7100, 0.7040, 0.7040], dtype=np.float64)
+    ts_short = np.array([t0 + i * 60_000 for i in range(len(prices_short))], dtype=np.int64)
+
+    res_s = cdca.simulate_crypto_dca_netting(
+        ts_short, prices_short,
+        side=-1, init_qty=1.0, step_pct=3.0, qty_mult=1.3, tp_pct=1.0,
+        fee_pct=0.05, qty_step=0.1, max_levels=0, stop_loss_pct=0.0, initial_balance=1000.0,
+    )
+    df_s = cdca.crypto_dca_result_to_df(res_s, symbol="XRPUSDT")
+    assert len(df_s) == 1
+    assert int(df_s.iloc[0]["Levels"]) == 2
+    assert abs(float(df_s.iloc[0]["Total_Qty"]) - 2.3) < 1e-6
+    exp_avg = (1.0 * 0.7000 + 1.3 * 0.7210) / 2.3
+    assert abs(float(df_s.iloc[0]["Avg_Price"]) - exp_avg) < 1e-6
+    assert df_s.iloc[0]["Reason"] == "TP_AVG"
+
+    # Verify 1:1 parity with Web Live CryptoDCANettingEngine for BOTH SHORT (-1) and LONG (+1)
+    n = 400
+    ts_wave = np.array([t0 + i * 60_000 for i in range(n)], dtype=np.int64)
+    px_wave = 0.70 + 0.08 * np.sin(np.linspace(0.0, 10.0 * np.pi, n))
+
+    for side in (-1, 1):
+        res_nb = cdca.simulate_crypto_dca_netting(
+            ts_wave, px_wave,
+            side=side, init_qty=1.0, step_pct=3.0, qty_mult=1.3, tp_pct=1.0,
+            fee_pct=0.05, qty_step=0.1, max_levels=0, stop_loss_pct=0.0, initial_balance=1000.0,
+        )
+        eng = cdca.CryptoDCANettingEngine(
+            symbol="XRPUSDT", side=side, init_qty=1.0, step_pct=3.0, qty_mult=1.3, tp_pct=1.0,
+            fee_pct=0.05, qty_step=0.1, max_levels=0, stop_loss_pct=0.0, initial_balance=1000.0,
+        )
+        close_cnt = 0
+        for i in range(n):
+            for ev in eng.on_tick(int(ts_wave[i]), float(px_wave[i])):
+                if ev["action"] in ("CLOSE_TP", "CLOSE_SL"):
+                    close_cnt += 1
+        assert int(res_nb[6]) == close_cnt and close_cnt >= 3, f"Cycle count mismatch for side={side}: nb={res_nb[6]} vs web={close_cnt}"
+        assert abs(float(res_nb[0]) - (eng.balance - 1000.0)) < 1e-6, f"Net realized mismatch for side={side}"
+        assert abs(float(res_nb[11]) - eng.total_fees_paid) < 1e-6, f"Total fees mismatch for side={side}"
+
+    # Verify max_levels cap & 100-event audit tracer
+    ev_df = cdca.trace_crypto_dca_events(
+        ts_wave, px_wave, symbol="XRPUSDT", side=-1,
+        init_qty=1.0, step_pct=3.0, qty_mult=1.3, tp_pct=1.0, fee_pct=0.05, qty_step=0.1, max_levels=2, max_events=100,
+    )
+    assert len(ev_df) >= 5
+    assert ev_df.iloc[0]["Action"] == "INIT_SHORT"
+    assert int(ev_df["Level"].max()) <= 2
+
+
+
 
 
 

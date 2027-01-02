@@ -1621,5 +1621,15 @@ def trace_arithmetic_grid_hedge_events(
     })
 
 
+# Re-export Crypto Netting DCA engine for unified `ea_core.exec_numba` access
+from .crypto_dca import (  # noqa: E402,F401
+    round_qty_step,
+    simulate_crypto_dca_netting,
+    crypto_dca_result_to_df,
+    CryptoDCANettingEngine,
+    trace_crypto_dca_events,
+)
+
+
 
 
