@@ -759,6 +759,29 @@ def test_invariant_15_crypto_dca_netting_colab_web_parity():
     assert int(ev_df["Level"].max()) <= 2
 
 
+def test_invariant_16_mt5t_aos_offset_i4_scale():
+    """
+    INVARIANT 16 (MT5T 32B AoS_Offset_i4 Price Scale Parity):
+      - Ensures `(base_b + offset_i4) / (10**digits)` divides BOTH base_b and offset by scale
+        (regression guard against XRPUSDT 2.1706 being mis-decoded as 21706.0).
+    """
+    import struct
+    import ea_core.colab_io as cio
+
+    digits = 4
+    base_ms = 1751414400000
+    base_b = 21706  # 2.1706
+    base_a = 21707  # 2.1707
+    cnt = 3
+    hdr = struct.pack("<4sBBHqiiII", b"MT5T", 1, digits, 0, base_ms, base_b, base_a, cnt, 0)
+    body = struct.pack("<iii", 0, 0, 0) + struct.pack("<iii", 1000, 10, 10) + struct.pack("<iii", 2000, -5, -5)
+    t, b, a = cio._decode_32(hdr + body, "AoS_Offset_i4")
+    assert abs(float(b[0]) - 2.1706) < 1e-9, f"Expected 2.1706, got {b[0]}"
+    assert abs(float(b[1]) - 2.1716) < 1e-9, f"Expected 2.1716, got {b[1]}"
+    assert abs(float(a[2]) - 2.1702) < 1e-9, f"Expected 2.1702, got {a[2]}"
+
+
+
 
 
 

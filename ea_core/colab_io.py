@@ -275,8 +275,8 @@ def _decode_32(raw, layout):
     if layout == "AoS_Offset_i4":
         return (
             base_ms + mat[:, 0].astype(np.int64),
-            (base_b + mat[:, 1].astype(np.float64) / scale),
-            (base_a + mat[:, 2].astype(np.float64) / scale),
+            (base_b + mat[:, 1].astype(np.int64)).astype(np.float64) / scale,
+            (base_a + mat[:, 2].astype(np.int64)).astype(np.float64) / scale,
         )
     if layout == "AoS_DeltaT_OffBA":
         return (
