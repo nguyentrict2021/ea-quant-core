@@ -275,11 +275,8 @@ def simulate_crypto_dca_netting(
         h_t[:h_n],
         h_bal[:h_n],
         h_eq[:h_n],
-        h_dd[:h_n],
-        c_id[:rec_n],
         c_open_ms[:rec_n],
         c_close_ms[:rec_n],
-        c_side[:rec_n],
         c_levels[:rec_n],
         c_qty[:rec_n],
         c_init_p[:rec_n],
@@ -293,22 +290,22 @@ def simulate_crypto_dca_netting(
     )
 
 
-def crypto_dca_result_to_df(res: tuple, *, symbol: str = ""):
-    """Convert 31-tuple from `simulate_crypto_dca_netting(...)` to a tz-naive DataFrame."""
+def crypto_dca_result_to_df(res: tuple, *, symbol: str = "", side: int = -1):
+    """Convert 28-tuple from `simulate_crypto_dca_netting(...)` to a tz-naive DataFrame."""
     import pandas as pd
 
-    if not isinstance(res, tuple) or len(res) < 31:
-        raise ValueError(f"[crypto_dca_result_to_df] Expected 31-element tuple, got len={len(res) if isinstance(res, tuple) else 'N/A'}")
+    if not isinstance(res, tuple) or len(res) < 28:
+        raise ValueError(f"[crypto_dca_result_to_df] Expected 28-element tuple, got len={len(res) if isinstance(res, tuple) else 'N/A'}")
 
     (
         _nr, _ne, _mdd, _mfdd, _rf, _pf, _nc, _wr,
         _mlv, _mq, _mnt, _tfees, _upnl,
-        _ht, _hb, _he, _hd,
-        c_id, c_open_ms, c_close_ms, c_side, c_levels, c_qty,
+        _ht, _hb, _he,
+        c_open_ms, c_close_ms, c_levels, c_qty,
         c_init_p, c_avg_p, c_close_p, c_fees, c_pnl, c_max_dd, c_bal, c_reason,
-    ) = res[:31]
+    ) = res[:28]
 
-    n = len(c_id)
+    n = len(c_open_ms)
     cols = [
         "Cycle", "Open_Time", "Open_Time_UTC", "Close_Time", "Close_Time_UTC",
         "Type", "Levels", "Total_Qty", "Init_Price", "Avg_Price", "Close_Price",
@@ -321,16 +318,16 @@ def crypto_dca_result_to_df(res: tuple, *, symbol: str = ""):
 
     open_dt = pd.to_datetime(np.asarray(c_open_ms, dtype=np.int64), unit="ms")
     close_dt = pd.to_datetime(np.asarray(c_close_ms, dtype=np.int64), unit="ms")
-    side_arr = np.asarray(c_side, dtype=np.int64)
     rsn_arr = np.asarray(c_reason, dtype=np.int64)
+    side_lbl = "short" if int(side) < 0 else "long"
 
     data = {
-        "Cycle": np.asarray(c_id, dtype=np.int64),
+        "Cycle": np.arange(1, n + 1, dtype=np.int64),
         "Open_Time": open_dt,
         "Open_Time_UTC": open_dt.strftime("%Y-%m-%d %H:%M:%S"),
         "Close_Time": close_dt,
         "Close_Time_UTC": close_dt.strftime("%Y-%m-%d %H:%M:%S"),
-        "Type": np.where(side_arr < 0, "short", "long"),
+        "Type": [side_lbl] * n,
         "Levels": np.asarray(c_levels, dtype=np.int64),
         "Total_Qty": np.round(np.asarray(c_qty, dtype=np.float64), 6),
         "Init_Price": np.asarray(c_init_p, dtype=np.float64),
