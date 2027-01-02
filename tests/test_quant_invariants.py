@@ -793,6 +793,77 @@ def test_invariant_16_mt5t_aos_offset_i4_scale():
     assert abs(float(a[2]) - 2.1702) < 1e-9, f"Expected 2.1702, got {a[2]}"
 
 
+def test_invariant_17_changelog_compact_v2_mq5_template_and_retention(tmp_path):
+    """
+    INVARIANT 17 (Compact Changelog v2 — Cách 2 JS MQ5 Template Dedup + Cách 4 Cleanup/Retention):
+      - Proves byte-for-byte identical MQ5 reconstruction from template + overrides.
+      - Proves 10 variants share 1 single MQ5 template in changelog HTML (> 80% size reduction).
+      - Proves Same-Inputs overwrite dedup & max_entries_per_stage retention + auto-archive.
+    """
+    import json
+    import pandas as pd
+    import ea_core.ui as eui
+    import ea_core.mq5_gen as mq5_gen
+
+    # 1. Byte-for-byte reconstruction parity
+    g1 = mq5_gen.generate_mq5(
+        {"InpInitLot": 0.01, "InpLotInc": 0.01, "InpGridStep": 0.001, "InpTargetProfitUSD": 1.0},
+        ea_name="DemoGrid", variant="V1", symbol="AUDCAD", tf="M1", strict_audit=True,
+    )
+    g2 = mq5_gen.generate_mq5(
+        {"InpInitLot": 0.02, "InpLotInc": 0.02, "InpGridStep": 0.002, "InpTargetProfitUSD": 3.0},
+        ea_name="DemoGrid", variant="V2", symbol="AUDCAD", tf="M1", strict_audit=True,
+    )
+    tid1, tpl1, ov1 = eui._extract_mq5_template_and_overrides(g1["code"])
+    tid2, tpl2, ov2 = eui._extract_mq5_template_and_overrides(g2["code"])
+    assert tid1 == tid2, "Two variants of the same preset must deduplicate to the SAME template ID!"
+    assert eui._reconstruct_mq5_from_template(tpl1, ov1) == g1["code"].replace("\r\n", "\n")
+    assert eui._reconstruct_mq5_from_template(tpl2, ov2) == g2["code"].replace("\r\n", "\n")
+
+    # 2. Build 10-row table with .set + auto-attached .mq5 links
+    rows = []
+    for k in range(1, 11):
+        sl = eui.make_set_link(
+            f"DemoGrid_V{k}.set",
+            f"InpTimeframe=M1\nInpInitLot={0.01*k:.2f}\nInpLotInc=0.01\nInpGridStep=0.00100\nInpTargetProfitUSD={k:.2f}\nInpMaxLevels=0\n",
+        )
+        rows.append({"Variant": f"V{k}", "Net_Profit": 100.0 * k, "Set_File": sl})
+    raw_html = eui.render_table(pd.DataFrame(rows), title="10-Row Sweep", show_html=False)
+    raw_len = len(raw_html.encode("utf-8"))
+
+    # 3. Write 4 distinct runs + 1 duplicate Same-Inputs run with max_entries_per_stage=3
+    drive_dir = str(tmp_path / "EA_Reports")
+    for run_i in (1, 2, 3, 4, 4):  # run 4 repeated twice -> must overwrite!
+        out_html_path = eui.append_stage_changelog(
+            project_notebook="DemoGrid.ipynb",
+            stage_num=3,
+            stage_title="Grid Sweep",
+            inputs_dict={"RUN": run_i, "SYMBOL": "AUDCAD"},
+            result_table_html=raw_html,
+            summary_metrics={"Net_Profit": float(run_i * 100)},
+            drive_root=drive_dir,
+            show_saved_msg=False,
+            max_entries_per_stage=3,
+        )
+
+    assert out_html_path is not None
+    with open(out_html_path, "r", encoding="utf-8") as f:
+        final_html = f.read()
+    with open(tmp_path / "EA_Reports" / "DemoGrid" / "DemoGrid_changelog_data.json", "r", encoding="utf-8") as f:
+        state = json.load(f)
+
+    assert state["version"] == 2
+    assert len(state["entries"]) == 3, f"Expected 3 retained entries, got {len(state['entries'])}"
+    assert len(state["mq5_templates"]) == 1, f"Expected 1 deduplicated MQ5 template, got {len(state['mq5_templates'])}"
+    # 3 runs * 10 rows = 30 MQ5 buttons, yet final HTML must be MUCH smaller than 3 * raw_len!
+    assert len(final_html.encode("utf-8")) < raw_len * 0.65, "Expected huge compression vs raw base64 HTML!"
+    assert "eaDownloadMq5FromTpl" in final_html
+    # Overflow run #1 must be archived cleanly
+    arch_file = tmp_path / "EA_Reports" / "DemoGrid" / "archive" / "DemoGrid_archive_stage3.json"
+    assert arch_file.exists(), "Expected overflow run to be archived in archive/"
+
+
+
 
 
 

@@ -4,8 +4,9 @@ import base64
 import datetime
 import json
 import os
+import re
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
@@ -570,6 +571,132 @@ def render_table(
     return html
 
 
+_MQ5_TPL_JS = """<script>
+let _EA_MQ5_TPL_CACHE = null;
+function eaDownloadMq5FromTpl(el) {
+  try {
+    if (!_EA_MQ5_TPL_CACHE) {
+      const node = document.getElementById("ea-mq5-templates");
+      _EA_MQ5_TPL_CACHE = node ? JSON.parse(node.textContent || "{}") : {};
+    }
+    const tplId = el.getAttribute("data-mq5-tpl");
+    const fn = el.getAttribute("data-mq5-fn") || "EA.mq5";
+    const ovB64 = el.getAttribute("data-mq5-ov") || "";
+    let code = _EA_MQ5_TPL_CACHE[tplId];
+    if (!code) { alert("Không tìm thấy template MQ5: " + tplId); return false; }
+    const bin = atob(ovB64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const ov = JSON.parse(new TextDecoder("utf-8").decode(bytes));
+    for (const [k, v] of Object.entries(ov)) {
+      code = code.split("/*@@" + k + "@@*/").join(v);
+    }
+    const blob = new Blob([code], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = fn;
+    document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 500);
+  } catch (err) {
+    alert("Lỗi giải nén MQ5: " + err);
+  }
+  return false;
+}
+</script>"""
+
+_RE_MQ5_INPUT_LINE = re.compile(
+    r"^([ \t]*input[ \t]+[A-Za-z0-9_]+[ \t]+([A-Za-z0-9_]+)[ \t]*=[ \t]*)([^;\n]+)(;.*)$",
+    re.MULTILINE,
+)
+_RE_MQ5_LINK_TAG = re.compile(
+    r'<a\b([^>]*?)>(.*?)</a>',
+    re.IGNORECASE | re.DOTALL,
+)
+_RE_STYLE_OR_SCRIPT = re.compile(
+    r"<(?:style|script)\b[^>]*>.*?</(?:style|script)>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _extract_mq5_template_and_overrides(mq5_code: str) -> Tuple[str, str, Dict[str, str]]:
+    """
+    Cách 2: Tách 1 file .mq5 thành (tpl_id, template_str, overrides_dict) sao cho
+    tái dựng lại bằng JS/Python khớp 100% từng byte (`reconstruct == original`).
+    """
+    import hashlib
+
+    norm = mq5_code.replace("\r\n", "\n")
+    overrides: Dict[str, str] = {}
+
+    # 1. Tách dòng header đầu tiên chứa tên file `//| Foo.mq5 ...` để các biến thể dùng chung 1 template
+    lines = norm.split("\n")
+    for idx in range(min(5, len(lines))):
+        if lines[idx].startswith("//|") and ".mq5" in lines[idx]:
+            overrides["__HDR_LINE__"] = lines[idx]
+            lines[idx] = "/*@@__HDR_LINE__@@*/"
+            break
+    body = "\n".join(lines)
+
+    # 2. Tách toàn bộ giá trị `input <type> <name> = <val>;`
+    def _sub_inp(m):
+        prefix, name, val, suffix = m.group(1), m.group(2), m.group(3), m.group(4)
+        overrides[name] = val
+        return f"{prefix}/*@@{name}@@*/{suffix}"
+
+    tpl_str = _RE_MQ5_INPUT_LINE.sub(_sub_inp, body)
+    tpl_id = hashlib.sha1(tpl_str.encode("utf-8")).hexdigest()[:12]
+    return tpl_id, tpl_str, overrides
+
+
+def _reconstruct_mq5_from_template(tpl_str: str, overrides: Dict[str, str]) -> str:
+    """Python mirror of JS `eaDownloadMq5FromTpl` (used for parity verification)."""
+    code = tpl_str
+    for k, v in overrides.items():
+        code = code.replace(f"/*@@{k}@@*/", v)
+    return code
+
+
+def _compact_table_html_for_changelog(html_str: str, mq5_templates: Dict[str, str]) -> str:
+    """
+    Cách 2 + 4A:
+      - Loại bỏ thẻ <style>/<script> trùng lặp trong từng bảng (file changelog tổng đã có 1 bản chung).
+      - Chuyển mọi link `<a download="...mq5" href="data:text/plain;base64,...">` thành nút JS siêu nhẹ
+        (~200 byte/dòng thay vì ~30 KB/dòng) dùng chung 1 template duy nhất trong `mq5_templates`.
+    """
+    if not html_str:
+        return ""
+    out = _RE_STYLE_OR_SCRIPT.sub("", str(html_str))
+
+    def _replace_mq5_link(m):
+        attrs, inner = m.group(1), m.group(2)
+        dl_m = re.search(r'download=["\']([^"\']+\.mq5)["\']', attrs, re.IGNORECASE)
+        href_m = re.search(r'href=["\']data:text/plain;base64,([A-Za-z0-9+/=\s]+)["\']', attrs, re.IGNORECASE)
+        if not (dl_m and href_m):
+            return m.group(0)
+        fn = dl_m.group(1)
+        b64_raw = re.sub(r"\s+", "", href_m.group(1))
+        try:
+            mq5_text = base64.b64decode(b64_raw).decode("utf-8", errors="replace")
+            tpl_id, tpl_str, overrides = _extract_mq5_template_and_overrides(mq5_text)
+            mq5_templates[tpl_id] = tpl_str
+            ov_json = json.dumps(overrides, ensure_ascii=False, separators=(",", ":"))
+            ov_b64 = base64.b64encode(ov_json.encode("utf-8")).decode("ascii")
+        except Exception:
+            return m.group(0)
+
+        style_m = re.search(r'style=["\']([^"\']*)["\']', attrs, re.IGNORECASE)
+        title_m = re.search(r'title=["\']([^"\']*)["\']', attrs, re.IGNORECASE)
+        style_attr = f' style="{style_m.group(1)}"' if style_m else ""
+        title_attr = f' title="{title_m.group(1)}"' if title_m else ""
+        return (
+            f'<a{style_attr}{title_attr} href="#" '
+            f'data-mq5-tpl="{tpl_id}" data-mq5-fn="{fn}" data-mq5-ov="{ov_b64}" '
+            f'onclick="return eaDownloadMq5FromTpl(this);">{inner}</a>'
+        )
+
+    return _RE_MQ5_LINK_TAG.sub(_replace_mq5_link, out).strip()
+
+
 def append_stage_changelog(
     project_notebook: Optional[str] = None,
     stage_num: int = 1,
@@ -580,13 +707,14 @@ def append_stage_changelog(
     lower_is_better: Optional[List[str]] = None,
     drive_root: str = "/content/drive/MyDrive/EA_Reports",
     show_saved_msg: bool = True,
+    max_entries_per_stage: int = 20,
 ) -> Optional[str]:
     """
-    Ghi nối tiếp changelog HTML dùng chung cho mọi project & mọi Stage trên Google Drive:
-    - Tự lấy tên file .ipynb nếu project_notebook=None.
-    - Sắp xếp Stage 1 -> 2 -> 3..., trong mỗi Stage mới nhất nằm trên cùng.
-    - Nhúng sẵn JS sort (eaSortTable) để các bảng trong file HTML mở từ Drive cũng sort được
-      và vẫn khóa dòng Baseline ở hàng 1.
+    Ghi nối tiếp changelog HTML siêu nhẹ (Cách 2 + Cách 4) dùng chung cho mọi project trên Google Drive:
+    - Cách 2 (JS MQ5 Template Dedup): 1000 nút `⬇️ .mq5` chỉ lưu 1 template chung (~20 KB), tải 1-click offline khớp 100% từng byte.
+    - Cách 4 (Chống phình file): Strip `<style>`/`<script>` trùng lặp, ghi đè khi chạy lại `Same Inputs`,
+      thu gọn các lần chạy cũ trong `<details>`, giữ tối đa `max_entries_per_stage` lần gần nhất trong file chính
+      và tự động lưu trữ bản cũ vào `archive/`.
     """
     if drive_root.startswith("/content/drive/MyDrive") and not os.path.exists("/content/drive/MyDrive"):
         return None
@@ -606,32 +734,99 @@ def append_stage_changelog(
     ts_display = now.strftime("%H:%M %d/%m/%Y")
     ts_sort = now.strftime("%Y%m%d_%H%M%S_%f")
 
-    entries = []
+    entries: List[Dict[str, Any]] = []
+    mq5_templates: Dict[str, str] = {}
     if os.path.exists(state_path):
         try:
             with open(state_path, "r", encoding="utf-8") as f:
-                entries = json.load(f)
+                raw_state = json.load(f)
+            if isinstance(raw_state, dict) and "entries" in raw_state:
+                entries = list(raw_state.get("entries") or [])
+                mq5_templates = dict(raw_state.get("mq5_templates") or {})
+            elif isinstance(raw_state, list):
+                # Tự động nâng cấp & nén lại toàn bộ lịch sử v1 cũ (vd 78.9 MB -> < 1 MB)!
+                entries = raw_state
         except Exception:
-            entries = []
+            entries, mq5_templates = [], {}
 
-    entries.append({
+    # Đảm bảo mọi entry cũ (nếu còn base64 .mq5 thô hoặc <style>/<script> lặp) đều được nén đồng bộ
+    for old_e in entries:
+        th = str(old_e.get("table_html") or "")
+        if ("data:text/plain;base64," in th and ".mq5" in th.lower()) or ("<style" in th.lower()) or ("<script" in th.lower()):
+            old_e["table_html"] = _compact_table_html_for_changelog(th, mq5_templates)
+
+    norm_inputs = {str(k): str(v) for k, v in inputs_dict.items()}
+    compact_new_html = _compact_table_html_for_changelog(str(result_table_html or ""), mq5_templates)
+    new_entry = {
         "stage_num": int(stage_num),
         "ts_display": ts_display,
         "ts_sort": ts_sort,
         "title": stage_title,
-        "inputs": {k: str(v) for k, v in inputs_dict.items()},
+        "inputs": norm_inputs,
         "metrics": summary_metrics or {},
-        "table_html": result_table_html,
-    })
+        "table_html": compact_new_html,
+    }
 
-    entries.sort(key=lambda x: (int(x["stage_num"]), -int(x["ts_sort"].replace("_", ""))))
+    # Cách 4B: Ghi đè nếu lần chạy gần nhất của cùng Stage có đúng Same Inputs & Same Title
+    entries.sort(key=lambda x: (int(x["stage_num"]), -int(str(x["ts_sort"]).replace("_", ""))))
+    replaced = False
+    for idx_e, ex_e in enumerate(entries):
+        if int(ex_e["stage_num"]) == int(stage_num):
+            if ex_e.get("inputs") == norm_inputs and str(ex_e.get("title", "")) == str(stage_title):
+                entries[idx_e] = new_entry
+                replaced = True
+            break
+    if not replaced:
+        entries.append(new_entry)
 
-    with open(state_path, "w", encoding="utf-8") as f:
-        json.dump(entries, f, ensure_ascii=False, indent=2)
+    entries.sort(key=lambda x: (int(x["stage_num"]), -int(str(x["ts_sort"]).replace("_", ""))))
 
+    # Cách 4D: Giới hạn retention mỗi Stage (mặc định 20 lần gần nhất) + tự động đẩy bản cũ sang archive/
     by_stage: Dict[int, list] = {}
     for e in entries:
         by_stage.setdefault(int(e["stage_num"]), []).append(e)
+
+    kept_entries: List[Dict[str, Any]] = []
+    cap_per_stg = max(1, int(max_entries_per_stage))
+    for stg in sorted(by_stage.keys()):
+        stg_list = by_stage[stg]
+        kept_entries.extend(stg_list[:cap_per_stg])
+        overflow = stg_list[cap_per_stg:]
+        if overflow:
+            try:
+                arch_dir = os.path.join(proj_dir, "archive")
+                os.makedirs(arch_dir, exist_ok=True)
+                arch_path = os.path.join(arch_dir, f"{proj_name}_archive_stage{stg}.json")
+                prev_arch: List[Dict[str, Any]] = []
+                if os.path.exists(arch_path):
+                    with open(arch_path, "r", encoding="utf-8") as af:
+                        prev_arch = json.load(af)
+                seen_ts = {str(x.get("ts_sort")) for x in prev_arch}
+                for ov_e in overflow:
+                    if str(ov_e.get("ts_sort")) not in seen_ts:
+                        prev_arch.append(ov_e)
+                with open(arch_path, "w", encoding="utf-8") as af:
+                    json.dump(prev_arch, af, ensure_ascii=False, separators=(",", ":"))
+            except Exception:
+                pass
+        by_stage[stg] = stg_list[:cap_per_stg]
+
+    entries = kept_entries
+
+    # Garbage-collect: chỉ giữ lại các mq5_templates đang thực sự được tham chiếu
+    used_tpls = set()
+    for e in entries:
+        for tid in re.findall(r'data-mq5-tpl="([a-f0-9]+)"', str(e.get("table_html") or "")):
+            used_tpls.add(tid)
+    mq5_templates = {k: v for k, v in mq5_templates.items() if k in used_tpls}
+
+    with open(state_path, "w", encoding="utf-8") as f:
+        json.dump(
+            {"version": 2, "mq5_templates": mq5_templates, "entries": entries},
+            f,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
 
     lib_set = set(lower_is_better or ["Max_DD", "Max_Loss_$", "DD"])
 
@@ -639,7 +834,7 @@ def append_stage_changelog(
     for stg in sorted(by_stage.keys()):
         stage_entries = by_stage[stg]
         blocks.append(
-            f'<h2 style="color:#ffd740;border-bottom:1px solid #30363d;padding-bottom:6px;margin-top:24px;">Stage {stg}</h2>'
+            f'<h2 style="color:#ffd740;border-bottom:1px solid #30363d;padding-bottom:6px;margin-top:24px;">Stage {stg} ({len(stage_entries)} runs)</h2>'
         )
 
         for idx, e in enumerate(stage_entries):
@@ -719,7 +914,7 @@ def append_stage_changelog(
                         f"{''.join(chips)}</div>"
                     )
 
-            is_open = " open" if e["ts_sort"] == ts_sort else ""
+            is_open = " open" if (idx == 0 and int(stg) == int(stage_num)) else ""
             blocks.append(f"""
 <details{is_open} style="background:#161b22;border:1px solid #30363d;border-radius:8px;margin:10px 0;padding:10px 14px;">
   <summary style="cursor:pointer;font-weight:700;color:#58a6ff;font-size:13.5px;outline:none;line-height:1.7;">
@@ -734,6 +929,7 @@ def append_stage_changelog(
 </details>
 """)
 
+    tpl_json_safe = json.dumps(mq5_templates, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
     doc = f"""<!doctype html>
 <html lang="vi">
 <head>
@@ -758,13 +954,15 @@ def append_stage_changelog(
   summary::-webkit-details-marker {{ color:#58a6ff; }}
 </style>
 {_SORT_JS}
+{_MQ5_TPL_JS}
 </head>
 <body>
-  <h1 style="color:#e6edf3;margin:0 0 4px 0;font-size:20px;">📓 {proj_name} — Colab Run Changelog</h1>
+  <h1 style="color:#e6edf3;margin:0 0 4px 0;font-size:20px;">📓 {proj_name} — Colab Run Changelog (Compact v2)</h1>
   <div style="color:#8b949e;font-size:12px;margin-bottom:16px;">
-    Cập nhật gần nhất: {ts_display} | Sắp xếp: Stage 1 → 2 → 3... (mới nhất nằm trên cùng trong mỗi Stage) | Bấm ▲▼ trên tiêu đề cột để sắp xếp (Baseline luôn cố định ở hàng 1)
+    Cập nhật gần nhất: {ts_display} | Templates MQ5 dùng chung: {len(mq5_templates)} | Tối đa {cap_per_stg} runs/Stage (bản cũ tự lưu tại <code>archive/</code>) | Bấm ▲▼ để sắp xếp
   </div>
   {"".join(blocks)}
+  <script id="ea-mq5-templates" type="application/json">{tpl_json_safe}</script>
 </body>
 </html>"""
 
