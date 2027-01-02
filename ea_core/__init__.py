@@ -40,6 +40,7 @@ from .crypto_dca import (
     crypto_dca_result_to_df,
     CryptoDCANettingEngine,
     trace_crypto_dca_events,
+    trace_crypto_dca_longest_chain,
 )
 from .zscore_lab import calc_mt5_zscore, run_zscore_lab
 from .stats_lab import calc_tstat_sqn, run_stats_lab

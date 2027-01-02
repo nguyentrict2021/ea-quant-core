@@ -758,6 +758,18 @@ def test_invariant_15_crypto_dca_netting_colab_web_parity():
     assert ev_df.iloc[0]["Action"] == "INIT_SHORT"
     assert int(ev_df["Level"].max()) <= 2
 
+    # Verify longest-chain Numba tracer
+    df_wave = cdca.crypto_dca_result_to_df(
+        cdca.simulate_crypto_dca_netting(ts_wave, px_wave, side=-1, init_qty=1.0, step_pct=3.0, qty_mult=1.3, tp_pct=1.0, fee_pct=0.05, qty_step=0.1),
+        symbol="XRPUSDT", side=-1,
+    )
+    chain_df, meta = cdca.trace_crypto_dca_longest_chain(
+        ts_wave, px_wave, df_wave, side=-1, init_qty=1.0, step_pct=3.0, qty_mult=1.3, tp_pct=1.0, fee_pct=0.05, qty_step=0.1, rank=1,
+    )
+    assert len(chain_df) == meta["levels"] + 1
+    assert chain_df.iloc[0]["Action"] == "INIT_SHORT"
+    assert chain_df.iloc[-1]["Action"] == "CLOSE_TP"
+
 
 def test_invariant_16_mt5t_aos_offset_i4_scale():
     """
