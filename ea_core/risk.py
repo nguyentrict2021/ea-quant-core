@@ -2,9 +2,24 @@
 from .compat import jit_optional
 
 
+def is_crypto_24_7_symbol(symbol) -> bool:
+    """Returns True if symbol ends with 'USDT' (case-insensitive) -> 24/7 crypto market."""
+    s = str(symbol or "").strip().upper()
+    return len(s) >= 4 and s.endswith("USDT")
+
+
+def default_session_bounds(symbol, default_start: int = 65, default_end: int = 1435):
+    """Returns (0, 1440) for 24/7 *USDT crypto symbols, otherwise (default_start, default_end)."""
+    if is_crypto_24_7_symbol(symbol):
+        return 0, 1440
+    return int(default_start), int(default_end)
+
+
 @jit_optional(cache=False)
 def is_in_session(tms, sess_start_min=65, sess_end_min=1435):
-    """Default 01:05 - 23:55 server time check."""
+    """Default 01:05 - 23:55 server time check; returns True 24/7 when sess_start_min <= 0 and sess_end_min >= 1440."""
+    if sess_start_min <= 0 and sess_end_min >= 1440:
+        return True
     cur_min = (tms // 60_000) % 1440
     return cur_min >= sess_start_min and cur_min < sess_end_min
 

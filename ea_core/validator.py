@@ -1216,14 +1216,29 @@ def verify_trades_session_compliance(
     sess_start_min: int = 65,
     sess_end_min: int = 1435,
     stage_label: str = "Cell",
+    symbol: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """
     Universal Session & Weekend Guard cho MỌI bảng lệnh mới tạo trong bất kỳ cell nào (bất kể `# @title`):
+      - Bỏ qua hoàn toàn cho các symbol Crypto 24/7 có 4 chữ cuối là `USDT` (vd: `BTCUSDT`, `ETHUSDT`).
       - Chặn mọi lệnh MỞ vào Thứ 7 / Chủ nhật (`dayofweek >= 5`).
       - Chặn mọi lệnh MỞ ngoài khung phiên `01:05–23:55` (`cur_min < 65` hoặc `cur_min >= 1435`).
     """
+    from .risk import is_crypto_24_7_symbol
+
     if not isinstance(trades_df, pd.DataFrame) or len(trades_df) == 0:
         return True, "SKIP (empty)"
+
+    if is_crypto_24_7_symbol(symbol):
+        return True, f"PASS (Crypto 24/7 bypass: {str(symbol).strip().upper()})"
+
+    # Auto-detect *USDT from DataFrame Symbol column if caller omitted symbol
+    for _sc in ("Symbol", "symbol", "SYMBOL"):
+        if _sc in trades_df.columns:
+            _syms = [str(x).strip() for x in trades_df[_sc].dropna().unique().tolist() if str(x).strip()]
+            if _syms and all(is_crypto_24_7_symbol(x) for x in _syms):
+                return True, f"PASS (Crypto 24/7 bypass from {_sc}: {', '.join(_syms[:3])})"
+            break
 
     o_col = None
     for c in ("Open_Time_UTC", "Open_Time", "Entry_Time", "OpenTime"):
@@ -1457,7 +1472,8 @@ def enable_changelog_guard(
                         raise RuntimeError(f"⛔ [STAGE6_CORRUPT_TRADE_SCHEMA — {eff_label} / {_vn}] " + " | ".join(_schema_errs))
                     break
 
-                ok_sess, det_sess = verify_trades_session_compliance(_val, df_name=_vn, stage_label=eff_label)
+                _cur_sym = str(ip.user_ns.get("SYMBOL") or ip.user_ns.get("symbol") or "").strip()
+                ok_sess, det_sess = verify_trades_session_compliance(_val, df_name=_vn, stage_label=eff_label, symbol=_cur_sym)
                 if not ok_sess:
                     doc_sess = _VALIDATOR_FIX_DOCS["CELL_TRADES_SESSION_VIOLATION"]
                     msg_sess = (
@@ -3005,12 +3021,14 @@ def audit_stage2_trades(
         if bt[sb] >= oms:
             row_v.append("LOOKAHEAD(bar_t[sig_bar] >= open_ms)")
 
-        # 2. Session & Weekend check
-        day_i = oms // 86_400_000
-        dow_i = (day_i + 3) % 7  # 0=Mon..4=Fri
-        cmin = (oms // 60_000) % 1440
-        if dow_i > 4 or cmin < int(sess_start_min) or cmin >= int(sess_end_min):
-            row_v.append(f"SESSION(dow={dow_i}, min={cmin})")
+        # 2. Session & Weekend check (bypassed for 24/7 *USDT crypto symbols)
+        from .risk import is_crypto_24_7_symbol as _is_c247
+        if (not _is_c247(symbol)) and not (int(sess_start_min) <= 0 and int(sess_end_min) >= 1440):
+            day_i = oms // 86_400_000
+            dow_i = (day_i + 3) % 7  # 0=Mon..4=Fri
+            cmin = (oms // 60_000) % 1440
+            if dow_i > 4 or cmin < int(sess_start_min) or cmin >= int(sess_end_min):
+                row_v.append(f"SESSION(dow={dow_i}, min={cmin})")
 
         # 2B. Date Range check (khi truyền date_from / date_to)
         if (d0_ms > 0 and oms < d0_ms) or (d1_ms > 0 and oms > d1_ms):

@@ -642,6 +642,61 @@ def test_invariant_13_mq5_10_rule_audit_and_zero_skeleton_gate():
     eui._MQ5_SKELETONS_IN_CELL.clear()
 
 
+def test_invariant_14_crypto_usdt_24_7_bypass():
+    """
+    INVARIANT 14 (Crypto 24/7 *USDT Market-Closed Bypass):
+      - Any symbol whose last 4 letters are 'USDT' (case-insensitive) bypasses
+        weekend (Sat/Sun), rollover (23:55-01:05), and Friday cutoff locks in:
+        risk.py, exec_numba.py, validator.py, and mq5_gen.py.
+    """
+    import pandas as pd
+    import ea_core.risk as rsk
+    import ea_core.mq5_gen as mq5_gen
+
+    # 1. Detector & default bounds
+    assert rsk.is_crypto_24_7_symbol("BTCUSDT") is True
+    assert rsk.is_crypto_24_7_symbol("ethusdt") is True
+    assert rsk.is_crypto_24_7_symbol("SOLUSDT") is True
+    assert rsk.is_crypto_24_7_symbol("XAUUSD") is False
+    assert rsk.is_crypto_24_7_symbol("AUDCAD") is False
+    assert rsk.default_session_bounds("BTCUSDT") == (0, 1440)
+    assert rsk.default_session_bounds("XAUUSD") == (65, 1435)
+
+    # 2. Saturday 00:15 UTC tick stream -> trades ALLOWED for BTCUSDT (0, 1440)
+    sat_t0 = int(pd.Timestamp("2025-01-04 00:15:00").value // 10**6)  # Saturday!
+    assert rsk.is_in_session(sat_t0, 0, 1440) is True
+    assert rsk.is_in_session(sat_t0, 65, 1435) is False
+
+    n = 200
+    t_ms = np.array([sat_t0 + i * 60_000 for i in range(n)], dtype=np.int64)
+    bids = 95000.0 + 200.0 * np.sin(np.linspace(0, 6 * np.pi, n))
+    asks = bids + 5.0
+    s_min, e_min = rsk.default_session_bounds("BTCUSDT")
+    res = ex.simulate_arithmetic_grid_hedge(
+        t_ms, bids, asks,
+        step_price=50.0, init_lot=0.01, lot_inc=0.01, target_profit_usd=1.0,
+        contract_value_usd=1.0, max_levels=0, initial_balance=10000.0,
+        start_min=s_min, end_min=e_min,
+    )
+    df_crypto = ex.grid_hedge_result_to_df(res)
+    assert len(df_crypto) >= 2, f"Expected weekend trades for BTCUSDT 24/7, got {len(df_crypto)}"
+
+    # 3. Validator: weekend trades PASS for BTCUSDT, FAIL for XAUUSD
+    ok_btc, msg_btc = val.verify_trades_session_compliance(df_crypto, symbol="BTCUSDT")
+    ok_xau, msg_xau = val.verify_trades_session_compliance(df_crypto, symbol="XAUUSD")
+    assert ok_btc is True, f"Expected BTCUSDT weekend trades to PASS, got: {msg_btc}"
+    assert ok_xau is False, f"Expected XAUUSD weekend trades to FAIL, got: {msg_xau}"
+
+    # 4. mq5_gen: auto-defaults 0..1440 for *USDT
+    out = mq5_gen.generate_mq5(
+        params={"InpInitLot": 0.01, "InpLotInc": 0.01, "InpGridStep": 50.0, "InpTargetProfitUSD": 1.0},
+        ea_name="CryptoGrid", variant="BTC_247", symbol="BTCUSDT", tf="M1", strict_audit=True,
+    )
+    assert "InpStartMin         = 0;" in out["code"]
+    assert "InpEndMin           = 1440;" in out["code"]
+
+
+
 
 
 

@@ -619,9 +619,10 @@ def simulate_stop_reentry(
             cur_day = day_id
             daily_pnl = 0.0
 
-        t0_weekend = (t0_dow >= 5)
-        t0_fri_close = (t0_dow == 4) and (t0_min >= fri_close_min)
-        t0_in_sess = (
+        is_24_7 = (sess_start_min <= 0) and (sess_end_min >= 1440)
+        t0_weekend = False if is_24_7 else (t0_dow >= 5)
+        t0_fri_close = False if is_24_7 else ((t0_dow == 4) and (t0_min >= fri_close_min))
+        t0_in_sess = True if is_24_7 else (
             (not t0_weekend)
             and (not t0_fri_close)
             and (t0_min >= sess_start_min)
@@ -724,9 +725,9 @@ def simulate_stop_reentry(
                 cur_day = tk_day
                 daily_pnl = 0.0
 
-            tk_weekend = (tk_dow >= 5)
-            tk_fri_close = (tk_dow == 4) and (tk_min >= fri_close_min)
-            tk_in_sess = (
+            tk_weekend = False if is_24_7 else (tk_dow >= 5)
+            tk_fri_close = False if is_24_7 else ((tk_dow == 4) and (tk_min >= fri_close_min))
+            tk_in_sess = True if is_24_7 else (
                 (not tk_weekend)
                 and (not tk_fri_close)
                 and (tk_min >= sess_start_min)

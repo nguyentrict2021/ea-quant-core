@@ -33,7 +33,7 @@ from .indicators import (
     calc_obv,
     calc_mfi,
 )
-from .risk import is_in_session, is_friday_cutoff, apply_sl_cap
+from .risk import is_in_session, is_friday_cutoff, apply_sl_cap, is_crypto_24_7_symbol, default_session_bounds
 from .zscore_lab import calc_mt5_zscore, run_zscore_lab
 from .stats_lab import calc_tstat_sqn, run_stats_lab
 CORE_VERSION = "2.5.0"

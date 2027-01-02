@@ -3518,12 +3518,24 @@ def generate_mq5(
         {"filename", "code", "preset", "audit", "output_path"}
     """
     from . import validator as _val
+    from .risk import is_crypto_24_7_symbol as _is_crypto_24_7
 
     p = dict(params or {})
     if spec and isinstance(spec.get("default_params"), dict):
         merged = dict(spec["default_params"])
         merged.update(p)
         p = merged
+
+    # Crypto 24/7 (*USDT): bypass market-closed session & Friday cutoff defaults
+    if _is_crypto_24_7(symbol):
+        if not any(k in p for k in ("InpSessionStartMin", "InpStartMin", "START_MIN", "start_min", "SESS_START_MIN")):
+            p["InpSessionStartMin"] = 0
+            p["InpStartMin"] = 0
+        if not any(k in p for k in ("InpSessionEndMin", "InpEndMin", "END_MIN", "end_min", "SESS_END_MIN")):
+            p["InpSessionEndMin"] = 1440
+            p["InpEndMin"] = 1440
+        if not any(k in p for k in ("InpFriCloseMin", "FRI_CLOSE_MIN", "fri_close_min")):
+            p["InpFriCloseMin"] = 0
 
     ea_clean  = _sanitize_ident(ea_name, "EA_AutoGen")
     var_clean = _sanitize_ident(variant, "Base")
